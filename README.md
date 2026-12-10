@@ -53,6 +53,11 @@
 - `*.apk`（Tailscale / Termux 安装包，约 137 MB）、`forward-*.log`（中转日志）、`__pycache__/`：体积大或纯日志，不进仓库
 - 任何密码、密钥都没有进仓库：`adb_tailscale_forward.py` 的代理凭证只从 `HTTPS_PROXY` 环境变量读，不硬编码、不打印
 
+## 新增分类目录（第二批，2026-12-10 11:30）
+
+- `redmi/` — 红米 K100 专属：`logs/forwarder/`（24 个中转日志）、`watchdog/`（30 秒看门狗定义、脚本、449 条运行记录）、`setup/`（USB 调试设置对话记录）、`discussions/`（多 AI 红米优化 brief 与综合结论）、`results/`（凌晨结果核查笔记）、`shots/INDEX.md`（103 张截图的完整清单；图片本身约 93.6 MB 是 PNG 二进制、推不进仓库，只留索引）。设备总结与反思在根目录 `redmi-summary-2026-12-10.md`、`huawei-to-redmi-reflection-2026-12-10.md`，不重复放
+- `faults/` — 卡点、故障、中转器、ADB 断连：`forwarder-logs/`（66 个中转日志，华为 62 个＋通用 2 个＋home 根目录 2 个）、`watchdog/`（华为看门狗定义、脚本、933 条运行记录）、`diagnosis/`（一加诊断日志）、`discussions/`（三家关于华为中转总死的综合结论）。审计与排查手册在根目录 `audit-2026-12-10-contradictions.md`、`docs/TROUBLESHOOTING.md`，中转本体与保活脚本在根目录 `adb_tailscale_forward.py`、`keep_forwarders.sh`
+
 ## 关键规则（摘录，完整版见台账与 docs）
 
 - 只抽一等奖是手机（iPhone / 小米 / 红米 / 其他手机）或 MacBook 的福袋；平板、相机等跳过；有观看时长要求的不抽

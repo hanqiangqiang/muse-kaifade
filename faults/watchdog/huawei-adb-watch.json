@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "id": "huawei-adb-watch",
+  "enabled": true,
+  "script_path": "~/hooks/scripts/huawei-adb-watch.sh",
+  "prompt": "华为 Mate 20 Pro 的 ADB 断了（127.0.0.1:15559 连不上），抖音福袋抽奖会因此中断。这是 Douyin 福袋目标（goal_5e9a567ed89a）的看门狗。\n\n按顺序做：\n1. 重启 ADB 转发器：后台运行 python3 ~/workspace/douyin-fudai/adb_tailscale_forward.py 100.109.174.37 5555 15559（如果端口已被占用，说明转发器还在，先查 adb devices 再决定）。\n2. adb connect 127.0.0.1:15559，然后三轮 shell echo 验证，确认 adb devices 显示 device、型号是 LYA-AL00。\n3. 成功后用 chat.send_message 告诉测试窗口（chat_id a29a69d1-cf3e-4cd7-80a2-e76f2e37429d）：ADB 已恢复、可以继续抽。\n4. 如果重连失败，把错误原样报给主聊天，不要反复重试超过 3 次。\n\n执行摘要里写清楚：断了多久、重连是否成功、验证结果。",
+  "poll_interval_secs": 30,
+  "script_timeout_secs": 600,
+  "delivery": {
+    "surface": "main"
+  },
+  "presentation_locale": "en-US",
+  "created_at_ms": 1796790193457,
+  "updated_at_ms": 1796851038659
+}

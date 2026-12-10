@@ -1,0 +1,2 @@
+forwarding 127.0.0.1:15559 -> 100.109.174.37:5555 via Tailscale proxy (Ctrl-C to stop)
+upstream connect failed: [Errno 111] Connection refused

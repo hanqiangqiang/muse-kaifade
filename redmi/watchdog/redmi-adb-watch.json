@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "id": "redmi-adb-watch",
+  "enabled": true,
+  "script_path": "~/hooks/scripts/redmi-adb-watch.sh",
+  "prompt": "红米 K100 的 ADB 断了（127.0.0.1:15560 连不上），抖音福袋抽奖会因此中断。这是 Douyin 福袋目标（goal_5e9a567ed89a）的看门狗。\n\n按顺序做：\n1. 重启 ADB 转发器：后台运行 python3 ~/workspace/douyin-fudai/adb_tailscale_forward.py 100.79.66.116 5555 15560（如果端口已被占用，说明转发器还在，先查 adb devices 再决定）。\n2. adb connect 127.0.0.1:15560，然后三轮 shell echo 验证，确认 adb devices 显示 device、型号是 M786BC。\n3. 成功后向主聊汇报恢复情况；如果重连失败，把错误原样报给主聊天，不要反复重试超过 3 次。\n\n执行摘要里写清楚：断了多久、重连是否成功、验证结果。",
+  "poll_interval_secs": 30,
+  "script_timeout_secs": 600,
+  "delivery": {
+    "surface": "main"
+  },
+  "presentation_locale": "zh-CN",
+  "created_at_ms": 1796859949488,
+  "updated_at_ms": 1796859974116
+}

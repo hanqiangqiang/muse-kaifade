@@ -1,0 +1,7 @@
+Traceback (most recent call last):
+  File "/home/hatch/workspace/douyin-fudai/adb_tailscale_forward.py", line 136, in <module>
+    raise SystemExit(main())
+                     ^^^^^^
+  File "/home/hatch/workspace/douyin-fudai/adb_tailscale_forward.py", line 117, in main
+    server.bind(("127.0.0.1", local_port))
+OSError: [Errno 98] Address already in use

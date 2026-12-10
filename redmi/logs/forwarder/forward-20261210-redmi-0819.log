@@ -1,0 +1,14 @@
+forwarding 127.0.0.1:15560 -> 100.79.66.116:5555 via Tailscale proxy (Ctrl-C to stop)
+upstream connect failed: proxy closed the connection during CONNECT
+upstream connect failed: proxy closed the connection during CONNECT
+upstream connect failed: proxy closed the connection during CONNECT
+upstream connect failed: proxy closed the connection during CONNECT
+upstream connect failed: proxy closed the connection during CONNECT
+upstream connect failed: proxy closed the connection during CONNECT
+upstream connect failed: proxy closed the connection during CONNECT
+upstream connect failed: proxy closed the connection during CONNECT
+upstream connect failed: proxy closed the connection during CONNECT
+upstream connect failed: proxy closed the connection during CONNECT
+upstream connect failed: proxy closed the connection during CONNECT
+upstream connect failed: proxy closed the connection during CONNECT
+upstream connect failed: proxy closed the connection during CONNECT
