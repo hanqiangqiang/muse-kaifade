@@ -1,0 +1,10 @@
+# 本仓库有意排除、不推送的内容
+shots/
+*.xlsx
+*.apk
+*.log
+forward-*.log
+__pycache__/
+*.pyc
+.muse-github-snapshot-sync.json
+*.muse-github-snapshot-sync.json.tmp-*

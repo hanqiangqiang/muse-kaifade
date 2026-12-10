@@ -1,0 +1,861 @@
+===== diff -- douyin_fudai_runner.py (remote main 8ef8e599 -> local, pushed as 0c1bcf6b + 6d9dbad4) =====
+--- /tmp/p0r2-before/douyin_fudai_runner.py	2026-12-08 05:29:56.614331754 +0000
++++ douyin_fudai_runner.py	2026-12-08 05:25:58.297645582 +0000
+@@ -319,6 +319,60 @@
+                     return int(x), int(y)
+         return None
+ 
++    def ui_dump_button_nodes(self) -> list[tuple[str, int, int]]:
++        """(label, centre-x, centre-y) of UI nodes that are buttons.
++
++        P0 round-2 fix 2026-12-08: a node counts as a button ONLY if
++        it is clickable (``clickable="true"``) or its class is a
++        Button. A plain text node is NEVER a button, even when its
++        text contains a button-like word ("发送评论" in a task
++        description is not a button). Each ``<node>`` is parsed
++        attribute by attribute, so attribute order in the dump does
++        not matter; nodes without class/clickable attributes count
++        as non-buttons. Empty list when the dump fails or has no
++        button nodes -- callers must treat that as unreadable.
++        """
++        try:
++            self.shell("uiautomator", "dump", "/sdcard/window_dump.xml", timeout=30.0)
++            xml = self.shell("cat", "/sdcard/window_dump.xml", timeout=30.0)
++        except AdbError:
++            return []
++        nodes: list[tuple[str, int, int]] = []
++        for chunk in re.finditer(r"<node\b[^>]*/>", xml):
++            node = chunk.group(0)
++            text_m = re.search(r'text="([^"]*)"', node)
++            desc_m = re.search(r'content-desc="([^"]*)"', node)
++            label = (text_m.group(1) if text_m else "") or (
++                desc_m.group(1) if desc_m else ""
++            )
++            if not label.strip():
++                continue
++            click_m = re.search(r'clickable="(true|false)"', node)
++            class_m = re.search(r'class="([^"]*)"', node)
++            clickable = bool(click_m and click_m.group(1) == "true")
++            cls = class_m.group(1) if class_m else ""
++            if not (clickable or cls.endswith("Button")):
++                continue
++            bounds_m = re.search(
++                r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node
++            )
++            if not bounds_m:
++                continue
++            x1, y1, x2, y2 = (int(v) for v in bounds_m.groups())
++            nodes.append((label, (x1 + x2) // 2, (y1 + y2) // 2))
++        return nodes
++
++    def find_button_in_ui_dump(self, needle: str) -> Optional[tuple[int, int]]:
++        """Centre of the first BUTTON node whose label contains ``needle``.
++
++        Unlike :meth:`find_in_ui_dump`, plain text nodes (task
++        descriptions) never match, even if they contain the needle.
++        """
++        for label, x, y in self.ui_dump_button_nodes():
++            if needle in label:
++                return x, y
++        return None
++
+     def tap(self, x: int, y: int) -> None:
+         self.shell("input", "tap", str(x), str(y))
+ 
+@@ -818,13 +872,20 @@
+     last_comment_abandon_reason: str = ""
+ 
+     # Markers that explicitly show the task is still incomplete (P0
+-    # final fix 2026-12-08). A bare "任务" on its own is NOT evidence:
++    # final fix 2026-12-08, tightened again in the P0 round-2 fix
++    # 2026-12-08). A bare "任务" on its own is NOT evidence:
+     # ordinary task descriptions ("福袋任务说明：…", "任务说明：…")
+     # carry the word without saying the task is undone. Only an
+     # explicit incomplete state counts: a progress fraction that is
+     # not finished yet ("任务 (0/2)", "任务 1/2"), the words
+     # "任务未完成", or a button whose label means the comment still
+     # has to be sent ("一键发表评论", "去发表评论", "发表评论").
++    # P0 round-2: a button label counts ONLY when it comes from a
++    # proven button source (see _classify_panel_state): a clickable
++    # UI-dump node, or OCR text cropped to the panel's button region.
++    # A button-like word inside plain panel text -- e.g. a task
++    # description saying "发送评论即可参与" -- is NOT button
++    # evidence and must classify as unknown, never not_done.
+     # A panel read without any of these (and without a participated
+     # marker) is NOT evidence of failure -- it is unreadable /
+     # ambiguous.
+@@ -832,19 +893,27 @@
+     PANEL_NOT_DONE_PROGRESS_RE = re.compile(r"任务\s*[（(]?\s*(\d+)\s*/\s*(\d+)")
+ 
+     @staticmethod
+-    def _classify_panel_state(text: str) -> str:
++    def _classify_panel_state(text: str, button_texts: str = "") -> str:
+         """Tri-state panel reading: "participated" | "not_done" | "unknown".
+ 
+         - "participated": panel explicitly shows 任务已完成 / 等待开奖 /
+           已参与.
+         - "not_done": panel EXPLICITLY shows the task still
+           incomplete: a progress fraction not yet finished
+-          ("任务 (0/2)"), the words "任务未完成", or a button whose
+-          label means the comment still has to be sent. A bare
+-          "任务" (ordinary task description) is NOT enough.
++          ("任务 (0/2)"), the words "任务未完成", or a button label
++          that is PROVEN to be a button. Proof means the label
++          appears in ``button_texts`` -- text of clickable UI-dump
++          nodes, or OCR text cropped to the panel's button region
++          (see _panel_button_texts). A button-like word in plain
++          panel text (task description, rules, activity intro) is
++          NOT proof: with no ``button_texts`` it classifies as
++          unknown, never not_done. A bare "任务" (ordinary task
++          description) is NOT enough either.
+         - "unknown": UI dump empty / OCR failed / panel unreadable, or
+-          readable text that shows neither state. Callers must re-check,
+-          never count this as a confirmed failure, never tap blindly.
++          readable text that shows neither state, or button/layout
++          information too weak to tell a button from prose.
++          Callers must re-check, never count this as a confirmed
++          failure, never tap blindly.
+         """
+         if not text or not text.strip():
+             return "unknown"
+@@ -857,7 +926,9 @@
+         progress = Runner.PANEL_NOT_DONE_PROGRESS_RE.search(text)
+         if progress and int(progress.group(1)) < int(progress.group(2)):
+             return "not_done"
+-        if any(m in text for m in Runner.PANEL_NOT_DONE_BUTTONS):
++        if button_texts and any(
++            m in button_texts for m in Runner.PANEL_NOT_DONE_BUTTONS
++        ):
+             return "not_done"
+         return "unknown"
+ 
+@@ -884,6 +955,47 @@
+             return ""
+         return text
+ 
++    def _panel_button_texts(self) -> str:
++        """Button evidence only, never plain panel text.
++
++        P0 round-2 fix 2026-12-08: a button label is trusted only
++        from a clickable UI-dump node, or -- when the dump yields
++        no button node -- from OCR text cropped to the panel's
++        button region (``REGIONS["button"]``, the bottom button
++        row). Ordinary task descriptions, rules and activity
++        intros never reach this return value. Empty string means
++        no reliable button evidence: callers must treat that as
++        unknown, never guess a button from plain text.
++        """
++        try:
++            nodes = self.adb.ui_dump_button_nodes()
++        except Exception:
++            nodes = []
++        if nodes:
++            return "\n".join(label for label, _, _ in nodes)
++        try:
++            _, text = self.shot_region_text("button")
++        except Exception:
++            return ""
++        return text
++
++    def _read_panel_state(self) -> str:
++        """Classify the current panel, with button evidence kept apart.
++
++        Plain panel text is classified first: participated markers,
++        "任务未完成" and an unfinished progress fraction are
++        explicit on their own. Only when that says unknown do we
++        consult proven button evidence -- a button-like word in
++        plain text must never turn an unknown panel into not_done.
++        """
++        panel_text = self._panel_state_text()
++        state = self._classify_panel_state(panel_text)
++        if state == "unknown":
++            state = self._classify_panel_state(
++                panel_text, button_texts=self._panel_button_texts()
++            )
++        return state
++
+     def _find_comment_button(self) -> tuple[Optional[tuple[int, int]], str]:
+         """Locate the one-tap button; returns (coords, last panel text).
+ 
+@@ -892,11 +1004,16 @@
+         Any read step that raises (UI dump / screenshot / OCR) is
+         treated as unreadable: (None, "") -- the caller re-checks
+         the panel instead of tapping blindly or counting a failure.
++        P0 round-2 fix 2026-12-08: the UI-dump search only matches
++        BUTTON nodes (see Adb.find_button_in_ui_dump); a task
++        description that merely mentions the button label is never
++        tapped. The OCR search already only looks inside the cropped
++        button region.
+         """
+         try:
+-            hit = self.adb.find_in_ui_dump("一键发表评论") or self.adb.find_in_ui_dump(
+-                "去发表评论"
+-            )
++            hit = self.adb.find_button_in_ui_dump(
++                "一键发表评论"
++            ) or self.adb.find_button_in_ui_dump("去发表评论")
+             if hit is not None:
+                 try:
+                     return hit, self.adb.ui_dump_text()
+@@ -926,6 +1043,28 @@
+         )
+         return "action_failed"
+ 
++    def _observe_after_uncertain_tap(self, confirmed_failures: int) -> str:
++        """Read-only re-observation after a tap whose result is uncertain.
++
++        P0 round-2 fix 2026-12-08: a tap exception does NOT prove the
++        tap never reached the phone -- the device may have executed
++        it and only the reply/transport failed. The result is
++        UNCERTAIN: never tap the same button again, never retry to
++        "clear" the uncertainty, never count a confirmed failure.
++        Only read-only panel reads are allowed here. If one shows
++        participated, the tap did land; otherwise abandon as unknown
++        and let the caller move on to the next room. "Still seeing
++        some keyword" is NOT proof the tap did not land.
++        """
++        for _ in range(COMMENT_TAP_RETRIES):
++            time.sleep(2.0)
++            if self._read_panel_state() == "participated":
++                return "participated"
++        return self._abandon_unknown(
++            confirmed_failures,
++            "点击后发生异常，结果不确定（设备可能已执行），未再点击、未累计确认失败",
++        )
++
+     def participate(self, room: str) -> str:
+         """Tap the panel's one-tap comment button. Never type by hand."""
+         self.last_comment_failures = 0
+@@ -933,7 +1072,7 @@
+         confirmed_failures = 0
+         unknown_rechecks = 0
+         while True:
+-            state = self._classify_panel_state(self._panel_state_text())
++            state = self._read_panel_state()
+             if state == "participated":
+                 return "participated"
+             if state == "unknown":
+@@ -963,22 +1102,16 @@
+                 try:
+                     self.adb.tap(*hit)
+                 except Exception:
+-                    # The tap itself failed (ADB error): it did not
+-                    # happen, so it is NOT a confirmed failure.
+-                    # Re-check the panel; never count this, never
+-                    # tap again blindly.
+-                    unknown_rechecks += 1
+-                    if unknown_rechecks >= COMMENT_TAP_RETRIES:
+-                        return self._abandon_unknown(
+-                            confirmed_failures,
+-                            "点击操作异常（ADB tap 失败），复核 3 次仍不明",
+-                        )
+-                    time.sleep(2.0)
+-                    continue
++                    # P0 round-2 fix: the exception proves nothing
++                    # about whether the tap landed. Do NOT loop back
++                    # and tap again -- go to read-only observation.
++                    return self._observe_after_uncertain_tap(
++                        confirmed_failures
++                    )
+             time.sleep(2.0)
+             # Fresh panel read after the tap: only an explicit
+             # not_done read may count as one confirmed failure.
+-            state = self._classify_panel_state(self._panel_state_text())
++            state = self._read_panel_state()
+             if state == "participated":
+                 return "participated"
+             if state == "unknown":
+@@ -1300,23 +1433,44 @@
+         ADB call is capped at min(IDLE_SWIPE_TIMEOUT_SECONDS,
+         remaining). ``now_fn`` / ``sleep_fn`` are injectable for
+         tests; production uses time.monotonic / time.sleep.
++        P0 round-2 fix 2026-12-08: a swipe that raises (ADB error /
++        timeout) or a failing time source stops this browsing round
++        at once -- no further swipe, no further wait. A swipe
++        exception never proves the swipe did not happen, and a
++        timeout is not a licence to keep going past the deadline.
+         """
+         now = now_fn or time.monotonic
+         sleep = sleep_fn or time.sleep
+-        end = now() + max(0.0, seconds)
++        try:
++            end = now() + max(0.0, seconds)
++        except Exception:
++            return
+         while True:
+-            remaining = end - now()
++            try:
++                remaining = end - now()
++            except Exception:
++                return
+             if remaining < IDLE_SWIPE_MIN_REMAINING_SECONDS:
+                 return
+             if not self.dry_run:
+-                self.adb.swipe(
+-                    360, 1100, 360, 400, random.randint(250, 600),
+-                    timeout=min(IDLE_SWIPE_TIMEOUT_SECONDS, remaining),
+-                )
+-            remaining = end - now()
++                try:
++                    self.adb.swipe(
++                        360, 1100, 360, 400, random.randint(250, 600),
++                        timeout=min(IDLE_SWIPE_TIMEOUT_SECONDS, remaining),
++                    )
++                except Exception:
++                    # Swipe failed / timed out: stop this round now.
++                    return
++            try:
++                remaining = end - now()
++            except Exception:
++                return
+             if remaining <= 0:
+                 return
+-            sleep(min(random.uniform(4.0, 12.0), remaining))
++            try:
++                sleep(min(random.uniform(4.0, 12.0), remaining))
++            except Exception:
++                return
+ 
+ 
+ # ---------------------------------------------------------------------------
+===== diff -- test_runner.py (remote main 8ef8e599 -> local, pushed as 0c1bcf6b + 6d9dbad4) =====
+--- /tmp/p0r2-before/test_runner.py	2026-12-08 05:29:58.698529211 +0000
++++ test_runner.py	2026-12-08 05:27:50.092645140 +0000
+@@ -33,6 +33,12 @@
+         self.keys: list[int] = []
+         self.shell_calls: list[str] = []
+         self.swipes: list[tuple[int, int, int, int, int, float]] = []
++        # P0 round-2 fix: a swipe takes real time on a phone. Tests
++        # model that cost with swipe_seconds + advance_time (a
++        # callable advancing the simulated clock); default 0 keeps
++        # the older deadline tests' behaviour.
++        self.swipe_seconds: float = 0.0
++        self.advance_time = None
+ 
+     def screencap_png(self) -> bytes:
+         return b"\x89PNG\r\n\x1a\nfake"
+@@ -43,6 +49,8 @@
+     def swipe(self, x1: int, y1: int, x2: int, y2: int, ms: int = 300,
+               timeout: float = 10.0) -> None:
+         self.swipes.append((x1, y1, x2, y2, ms, timeout))
++        if self.advance_time is not None:
++            self.advance_time(self.swipe_seconds)
+         super().swipe(x1, y1, x2, y2, ms, timeout)
+ 
+     def keyevent(self, code: int) -> None:
+@@ -78,6 +86,49 @@
+     return Runner(adb=FakeAdb(), ocr=ocr, ledger_path=Path(ledger), log=lambda *_: None)
+ 
+ 
++def _dump_xml(nodes: str) -> str:
++    """Wrap ``<node .../>`` fragments in a minimal uiautomator dump."""
++    return f'<?xml version="1.0" encoding="UTF-8"?><hierarchy>{nodes}</hierarchy>'
++
++
++def _dump_node(text, clickable, bounds, cls="android.widget.TextView"):
++    return (
++        f'<node index="0" text="{text}" resource-id="" class="{cls}" '
++        'package="com.ss.android.ugc.aweme" content-desc="" '
++        'checkable="false" checked="false" '
++        f'clickable="{str(clickable).lower()}" enabled="true" '
++        'focusable="false" focused="false" scrollable="false" '
++        'long-clickable="false" password="false" selected="false" '
++        f'bounds="{bounds}"/>'
++    )
++
++
++class DumpXmlAdb(FakeAdb):
++    """FakeAdb whose uiautomator dump returns canned XML.
++
++    ``tap()`` flips the dump to ``completed_xml`` so the post-tap
++    panel read can show a completed state. The OCR backend is only
++    reached for the button-region fallback when the dump carries no
++    button node.
++    """
++
++    def __init__(self, xml, completed_xml=None):
++        super().__init__()
++        self.dump_xml = xml
++        self.completed_xml = completed_xml
++
++    def shell(self, *args: str, timeout: float = 60.0) -> str:
++        self.shell_calls.append(" ".join(args))
++        if args and args[0] in ("uiautomator", "cat"):
++            return self.dump_xml
++        return ""
++
++    def tap(self, x: int, y: int) -> None:
++        super().tap(x, y)
++        if self.completed_xml is not None:
++            self.dump_xml = self.completed_xml
++
++
+ class EligibilityTests(unittest.TestCase):
+     def test_iphone_eligible(self):
+         self.assertTrue(is_eligible_prize("一等奖 iPhone 18 Pro"))
+@@ -247,8 +298,25 @@
+ 
+         self.assertEqual(R._classify_panel_state("任务已完成 等待开奖"), "participated")
+         self.assertEqual(R._classify_panel_state("福袋面板 任务 (0/2)"), "not_done")
++        # P0 round-2 fix: a button label in PLAIN panel text proves
++        # nothing -- it may be a task description. Without button
++        # evidence it is unknown, never not_done.
++        self.assertEqual(R._classify_panel_state("一键发表评论"), "unknown")
++        self.assertEqual(R._classify_panel_state("发送评论"), "unknown")
++        self.assertEqual(R._classify_panel_state("发表评论"), "unknown")
++        # The same label IS not_done when it comes from a proven
++        # button source (clickable UI-dump node / button-region OCR).
++        self.assertEqual(
++            R._classify_panel_state("福袋面板", button_texts="一键发表评论"),
++            "not_done",
++        )
++        self.assertEqual(
++            R._classify_panel_state("福袋面板", button_texts="去发表评论"),
++            "not_done",
++        )
+         self.assertEqual(
+-            R._classify_panel_state("一键发表评论"), "not_done"
++            R._classify_panel_state("福袋面板", button_texts="发送评论"),
++            "not_done",
+         )
+         self.assertEqual(R._classify_panel_state(""), "unknown")
+         self.assertEqual(R._classify_panel_state("   "), "unknown")
+@@ -272,6 +340,25 @@
+             R._classify_panel_state("超级福袋 任务：发送指定评论"),
+             "unknown",
+         )
++        # P0 round-2 fix: a description that literally contains a
++        # button-like word ("发送评论" / "发表评论") is still just a
++        # description -- no button evidence, so unknown.
++        self.assertEqual(
++            R._classify_panel_state("任务说明：发送评论即可参与"),
++            "unknown",
++        )
++        self.assertEqual(
++            R._classify_panel_state("任务说明：发表评论赢福袋"),
++            "unknown",
++        )
++        self.assertEqual(
++            R._classify_panel_state("福袋任务：发送评论，点亮灯牌"),
++            "unknown",
++        )
++        self.assertEqual(
++            R._classify_panel_state("活动介绍：点击发表评论参与抽奖"),
++            "unknown",
++        )
+         # Explicit incomplete states still count as not_done.
+         self.assertEqual(R._classify_panel_state("福袋面板 任务 (1/2)"), "not_done")
+         self.assertEqual(R._classify_panel_state("福袋面板 任务 0/2"), "not_done")
+@@ -292,6 +379,93 @@
+         self.assertEqual(runner.last_comment_failures, 0)
+         self.assertIn("状态不明", runner.last_comment_abandon_reason)
+ 
++    def test_description_with_send_comment_word_is_unknown_no_tap(self):
++        # P0 round-2 fix: the panel description says "发送评论",
++        # but the node carrying it is NOT clickable and the
++        # button-region OCR reads nothing: no proven button, so
++        # unknown, 0 confirmed failures, 0 taps.
++        desc_xml = _dump_xml(
++            _dump_node("任务说明：发送评论即可参与", False, "[100,500][620,560]")
++        )
++        runner = Runner(
++            adb=DumpXmlAdb(desc_xml), ocr=FakeOcr([""] * 30),
++            ledger_path=Path("/tmp/test-ledger.md"), log=lambda *_: None,
++        )
++        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
++            self.assertEqual(runner.participate("四火姐姐"), "action_failed")
++        self.assertEqual(runner.adb.taps, [])
++        self.assertEqual(runner.last_comment_failures, 0)
++        self.assertIn("状态不明", runner.last_comment_abandon_reason)
++
++    def test_description_with_publish_comment_word_is_unknown_no_tap(self):
++        # Same shape for "发表评论" in a description node.
++        desc_xml = _dump_xml(
++            _dump_node("活动介绍：点击发表评论参与抽奖", False, "[100,500][620,560]")
++        )
++        runner = Runner(
++            adb=DumpXmlAdb(desc_xml), ocr=FakeOcr([""] * 30),
++            ledger_path=Path("/tmp/test-ledger.md"), log=lambda *_: None,
++        )
++        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
++            self.assertEqual(runner.participate("四火姐姐"), "action_failed")
++        self.assertEqual(runner.adb.taps, [])
++        self.assertEqual(runner.last_comment_failures, 0)
++        self.assertIn("状态不明", runner.last_comment_abandon_reason)
++
++    def test_non_clickable_node_with_button_label_is_not_a_button(self):
++        # A description node that literally mentions the button label
++        # ("点击一键发表评论参与抽奖") but is not clickable is prose,
++        # not a button: unknown, no tap, no failure.
++        desc_xml = _dump_xml(
++            _dump_node("点击一键发表评论参与抽奖", False, "[100,500][620,560]")
++        )
++        runner = Runner(
++            adb=DumpXmlAdb(desc_xml), ocr=FakeOcr([""] * 30),
++            ledger_path=Path("/tmp/test-ledger.md"), log=lambda *_: None,
++        )
++        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
++            self.assertEqual(runner.participate("四火姐姐"), "action_failed")
++        self.assertEqual(runner.adb.taps, [])
++        self.assertEqual(runner.last_comment_failures, 0)
++        self.assertIn("状态不明", runner.last_comment_abandon_reason)
++
++    def test_real_clickable_button_still_recognised(self):
++        # P0 round-2 fix: a genuinely clickable button node is still
++        # recognised as not_done, tapped once, and the round succeeds
++        # when the post-tap panel shows completed.
++        button_xml = _dump_xml(
++            _dump_node("一键发表评论", True, "[100,900][620,980]")
++            + _dump_node("超级福袋", False, "[10,20][100,80]")
++        )
++        completed_xml = _dump_xml(
++            _dump_node("任务已完成 等待开奖", False, "[100,500][620,560]")
++        )
++        runner = Runner(
++            adb=DumpXmlAdb(button_xml, completed_xml),
++            ocr=FakeOcr([""] * 10),
++            ledger_path=Path("/tmp/test-ledger.md"), log=lambda *_: None,
++        )
++        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
++            self.assertEqual(runner.participate("琦儿"), "participated")
++        self.assertEqual(runner.adb.taps, [(360, 940)])
++        self.assertEqual(runner.last_comment_failures, 0)
++
++    def test_ocr_without_layout_info_is_unknown_no_tap(self):
++        # P0 round-2 fix: UI dump empty, OCR panel text mentions
++        # "发送评论" in a description, and the button-region OCR
++        # reads nothing usable: the words cannot be proven to be a
++        # button, so unknown, 0 failures, 0 taps.
++        # OCR calls alternate panel read / button-region read.
++        ocr = FakeOcr(
++            ["任务说明：发送评论即可参与", ""] * 3 + [""] * 10, finds={}
++        )
++        runner = make_runner(ocr)
++        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
++            self.assertEqual(runner.participate("四火姐姐"), "action_failed")
++        self.assertEqual(runner.adb.taps, [])
++        self.assertEqual(runner.last_comment_failures, 0)
++        self.assertIn("状态不明", runner.last_comment_abandon_reason)
++
+     def test_button_failure_never_types_manually(self):
+         ocr = FakeOcr(["福袋面板 任务 (0/2)"] * 10, finds={})
+         runner = make_runner(ocr)
+@@ -301,6 +475,68 @@
+         self.assertEqual(typed, [])
+ 
+ 
++class TapExceptionTests(unittest.TestCase):
++    """P0 round-2 fix: a tap exception makes the result UNCERTAIN --
++    the device may have executed the tap and only the reply failed.
++    Never tap the same button again, never count a failure."""
++
++    def _raising_tap_adb(self):
++        from douyin_fudai_runner import AdbError
++
++        class RaisingTapAdb(FakeAdb):
++            def __init__(self):
++                super().__init__()
++                self.tap_attempts: list[tuple[int, int]] = []
++
++            def tap(self, x: int, y: int) -> None:
++                self.tap_attempts.append((x, y))
++                raise AdbError("adb: input tap failed")
++
++        return RaisingTapAdb()
++
++    def _runner_with(self, adb, ocr):
++        return Runner(
++            adb=adb, ocr=ocr,
++            ledger_path=Path("/tmp/test-ledger.md"), log=lambda *_: None,
++        )
++
++    def test_tap_exception_then_participated_means_tap_landed(self):
++        # The tap was executed by the device but the call raised;
++        # a read-only re-observation shows completed: success, and
++        # exactly one tap attempt -- no second tap.
++        adb = self._raising_tap_adb()
++        ocr = FakeOcr(
++            [
++                "福袋面板 任务 (0/2)",
++                "福袋面板 任务 (0/2)",
++                "福袋面板 任务已完成 等待开奖",
++            ],
++            finds={"一键发表评论": (360, 1200)},
++        )
++        runner = self._runner_with(adb, ocr)
++        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
++            self.assertEqual(runner.participate("琦儿"), "participated")
++        self.assertEqual(adb.tap_attempts, [(360, 1200)])
++        self.assertEqual(runner.last_comment_failures, 0)
++
++    def test_tap_exception_never_retaps_and_counts_no_failure(self):
++        # The tap raised and the panel still shows not_done: the
++        # result is uncertain, so no second tap, no counted failure,
++        # abandon as 状态不明 after read-only re-observation.
++        adb = self._raising_tap_adb()
++        ocr = FakeOcr(
++            ["福袋面板 任务 (0/2)"] * 30, finds={"一键发表评论": (360, 1200)}
++        )
++        runner = self._runner_with(adb, ocr)
++        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
++            self.assertEqual(runner.participate("四火姐姐"), "action_failed")
++        self.assertEqual(adb.tap_attempts, [(360, 1200)])
++        self.assertEqual(len(adb.tap_attempts), 1)
++        self.assertEqual(runner.last_comment_failures, 0)
++        self.assertIn("状态不明", runner.last_comment_abandon_reason)
++        self.assertIn("未再点击", runner.last_comment_abandon_reason)
++
++
+ class AuthorizationTests(unittest.TestCase):
+     """Xiaomi/Redmi 2-hour temporary grant (user 2026-12-08)."""
+ 
+@@ -638,6 +874,20 @@
+         self.assertIn("一键发表评论", adb.ui_dump_text())
+         self.assertEqual(adb.find_in_ui_dump("一键发表评论"), (360, 940))
+ 
++    def test_ui_dump_button_nodes_only_clickable(self):
++        # P0 round-2 fix: only clickable/Button nodes are buttons; a
++        # plain text node is never a button even if it mentions one.
++        xml = _dump_xml(
++            _dump_node("一键发表评论", True, "[100,900][620,980]")
++            + _dump_node("任务说明：发送评论即可参与", False, "[100,500][620,560]")
++            + _dump_node("去发表评论", False, "[100,1000][620,1080]")
++        )
++        adb = DumpXmlAdb(xml)
++        self.assertEqual(adb.ui_dump_button_nodes(), [("一键发表评论", 360, 940)])
++        self.assertEqual(adb.find_button_in_ui_dump("一键发表评论"), (360, 940))
++        self.assertIsNone(adb.find_button_in_ui_dump("发送评论"))
++        self.assertIsNone(adb.find_button_in_ui_dump("去发表评论"))
++
+ 
+ class PanelReadExceptionTests(unittest.TestCase):
+     """P0 final fix 2026-12-08: an exception in ANY panel-read step
+@@ -759,6 +1009,10 @@
+         self.sleeps.append(seconds)
+         self.t += seconds
+ 
++    def advance(self, seconds: float) -> None:
++        """Move the clock without recording a sleep (a swipe's cost)."""
++        self.t += seconds
++
+ 
+ class IdleBrowseTests(unittest.TestCase):
+     """P0 final fix 2026-12-08: idle_browse() must never run past its
+@@ -812,6 +1066,88 @@
+         self.assertEqual(clock.sleeps, [7.0])
+         self.assertEqual(len(runner.adb.swipes), 1)
+ 
++    def _browse_with_swipe(self, seconds, dwell, swipe_seconds):
++        # P0 round-2: the fake swipe consumes simulated time, so the
++        # test can prove the deadline still holds after a slow swipe.
++        clock = FakeClock()
++        runner = make_runner(FakeOcr(["福袋面板"]))
++        runner.adb.swipe_seconds = swipe_seconds
++        runner.adb.advance_time = clock.advance
++        with mock.patch("douyin_fudai_runner.random.uniform", return_value=dwell):
++            runner.idle_browse(
++                seconds, now_fn=clock.monotonic, sleep_fn=clock.sleep
++            )
++        return runner, clock
++
++    def test_swipe_cost_recomputed_after_swipe(self):
++        # Each swipe costs 2 s of a 10 s budget: swipe, wait 4, swipe,
++        # wait 2 (capped) -- remaining is re-read after every swipe.
++        runner, clock = self._browse_with_swipe(10.0, dwell=4.0, swipe_seconds=2.0)
++        self.assertEqual(clock.sleeps, [4.0, 2.0])
++        self.assertEqual(len(runner.adb.swipes), 2)
++        self.assertEqual(clock.t, 10.0)
++
++    def test_swipe_consuming_near_budget_caps_wait(self):
++        # A swipe costs 8 s of a 10 s budget: the wait after it is
++        # capped at the 2 s left, never past the deadline.
++        runner, clock = self._browse_with_swipe(10.0, dwell=12.0, swipe_seconds=8.0)
++        self.assertEqual(clock.sleeps, [2.0])
++        self.assertEqual(len(runner.adb.swipes), 1)
++        self.assertEqual(clock.t, 10.0)
++
++    def test_swipe_timeout_stops_immediately(self):
++        # A swipe that raises (ADB error / timeout) stops the round
++        # at once: no second swipe, no wait.
++        from douyin_fudai_runner import AdbError
++
++        class RaisingSwipeAdb(FakeAdb):
++            def swipe(self, x1, y1, x2, y2, ms=300, timeout=10.0):
++                self.swipes.append((x1, y1, x2, y2, ms, timeout))
++                raise AdbError("adb: input swipe timed out")
++
++        clock = FakeClock()
++        runner = Runner(
++            adb=RaisingSwipeAdb(), ocr=FakeOcr(["福袋面板"]),
++            ledger_path=Path("/tmp/test-ledger.md"), log=lambda *_: None,
++        )
++        with mock.patch("douyin_fudai_runner.random.uniform", return_value=4.0):
++            runner.idle_browse(30.0, now_fn=clock.monotonic, sleep_fn=clock.sleep)
++        self.assertEqual(len(runner.adb.swipes), 1)
++        self.assertEqual(clock.sleeps, [])
++
++    def test_swipe_ending_exactly_at_deadline_stops(self):
++        # The swipe ends exactly on the deadline: no wait, no new swipe.
++        runner, clock = self._browse_with_swipe(10.0, dwell=4.0, swipe_seconds=10.0)
++        self.assertEqual(len(runner.adb.swipes), 1)
++        self.assertEqual(clock.sleeps, [])
++        self.assertEqual(clock.t, 10.0)
++
++    def test_no_new_swipe_when_remaining_under_two_seconds_after_swipe(self):
++        # After an 8.5 s swipe only 1.5 s remain: the wait is capped
++        # at 1.5 s and no second swipe is ever started.
++        runner, clock = self._browse_with_swipe(10.0, dwell=12.0, swipe_seconds=8.5)
++        self.assertEqual(len(runner.adb.swipes), 1)
++        self.assertEqual(clock.sleeps, [1.5])
++        self.assertEqual(clock.t, 10.0)
++
++    def test_now_fn_raising_stops_safely(self):
++        # A failing time source stops the round at once: no swipe,
++        # no wait.
++        calls = {"n": 0}
++
++        def flaky_now():
++            calls["n"] += 1
++            if calls["n"] == 1:
++                return 0.0
++            raise RuntimeError("clock failed")
++
++        clock = FakeClock()
++        runner = make_runner(FakeOcr(["福袋面板"]))
++        with mock.patch("douyin_fudai_runner.random.uniform", return_value=4.0):
++            runner.idle_browse(30.0, now_fn=flaky_now, sleep_fn=clock.sleep)
++        self.assertEqual(runner.adb.swipes, [])
++        self.assertEqual(clock.sleeps, [])
++
+ 
+ class LedgerTests(unittest.TestCase):
+     def test_participation_row_shape(self):
+===== diff -- docs/RULES.md (remote main 8ef8e599 -> local, pushed as 0c1bcf6b + 6d9dbad4) =====
+--- /tmp/p0r2-before/docs/RULES.md	2026-12-08 05:30:00.866768022 +0000
++++ docs/RULES.md	2026-12-08 05:29:00.488644862 +0000
+@@ -47,7 +47,15 @@
+   点按后复核仍未完成，才能累计一次确认失败。**仅出现“任务”字样的
+   普通任务说明不算未完成**（2026-12-08 P0 最终修正）：必须是明确的
+   未完成进度（如“任务 0/2”）、“任务未完成”字样或明确的未完成按钮。
++  （2026-12-08 P0 第二轮修正）“明确的未完成按钮”必须是经可靠识别的
++  按钮：UI dump 中可点击的控件节点，或面板底部按钮行裁切后的 OCR
++  文本。任务说明正文、规则描述、活动介绍里出现的“发送评论”
++  “发表评论”等词不是按钮证据；无法区分按钮与正文时一律判状态不明，
++  不得点击。
+   UI dump、截图、OCR 任一环节抛异常时，同样统一归为状态不明。
++  点按本身抛异常时结果不确定（设备可能已执行）：**不得再点同一按钮，
++  不得重试消除不确定**；只做只读复核，复核仍无法确认时记“状态不明”
++  安全退出，不累计确认失败。
+   代码：`participate()` +
+   `_classify_panel_state()`（三状态：participated / not_done / unknown）。
+ 
+@@ -112,6 +120,8 @@
+   有截止时间控制（2026-12-08 P0 最终修正）：每次滑动和等待前都重算
+   剩余时间，等待时长不得超过剩余时间，单次滑动的 ADB 超时不超过
+   剩余时间且上限 10 秒，剩余不足 2 秒时不再开始新的滑动。
++  （2026-12-08 P0 第二轮修正）滑动抛异常/超时或时间源异常时，立即
++  安全停止本轮刷视频，不再滑动或等待。
+ - 刷视频时**只看不点赞、不评论、不关注**。
+ - 执行器里没有无条件刷视频的逻辑：`main()` 不再每轮后固定刷 60 秒，
+   空档由 `handle_gap()` 按上面两条决定（见 `douyin_fudai_runner.py`，
+===== diff -- docs/TROUBLESHOOTING.md (remote main 8ef8e599 -> local, pushed as 0c1bcf6b + 6d9dbad4) =====
+--- /tmp/p0r2-before/docs/TROUBLESHOOTING.md	2026-12-08 05:30:03.137251175 +0000
++++ docs/TROUBLESHOOTING.md	2026-12-08 05:29:00.478644862 +0000
+@@ -24,7 +24,15 @@
+   点按后复核仍未完成，才能累计一次确认失败。**仅出现“任务”字样的
+   普通任务说明不算未完成**（2026-12-08 P0 最终修正）：必须是明确的
+   未完成进度（如“任务 0/2”）、“任务未完成”字样或明确的未完成按钮。
++  （2026-12-08 P0 第二轮修正）“明确的未完成按钮”必须是经可靠识别的
++  按钮：UI dump 中可点击的控件节点，或面板底部按钮行裁切后的 OCR
++  文本。任务说明正文、规则描述、活动介绍里出现的“发送评论”
++  “发表评论”等词不是按钮证据；无法区分按钮与正文时一律判状态不明，
++  不得点击。
+   UI dump、截图、OCR 任一环节抛异常时，同样统一归为状态不明。
++  点按本身抛异常时结果不确定（设备可能已执行）：**不得再点同一按钮，
++  不得重试消除不确定**；只做只读复核，复核仍无法确认时记“状态不明”
++  安全退出，不累计确认失败。
+   代码：`participate()` + `_classify_panel_state()`（三状态：
+   participated / not_done / unknown）。
+ - 陈泽例外：他的面板本身要求手动输入“点点关注”，按面板要求输；
+===== diff -- README.md (remote main 8ef8e599 -> local, pushed as 0c1bcf6b + 6d9dbad4) =====
+--- /tmp/p0r2-before/README.md	2026-12-08 05:30:05.167415731 +0000
++++ README.md	2026-12-08 05:29:05.005644845 +0000
+@@ -72,7 +72,7 @@
+ - 手机：华为 Mate 20 Pro，抖音已登录，Tailscale 已 Connected（见 `docs/DEVICE.md`）。
+   **2026-12-08 09:00 起暂停抽**，新手机到货确认型号后再做设备适配。
+ - 单元测试：`python3 -m unittest test_statistics_core test_runner test_build_fudai_xlsx -v`
+-  （77 个测试，应全部通过；没有 pytest 依赖。系统 Python 和 RapidOCR venv 各跑一遍结果一致。）
++  （91 个测试，应全部通过；没有 pytest 依赖。系统 Python 和 RapidOCR venv 各跑一遍结果一致。2026-12-08 P0 第二轮修正后由 77 个增至 91 个。）
+   单元测试只证明规则与纯函数逻辑，不代表真机可用；真机测试尚未执行。
+ 
+ ## 日常怎么跑一轮（从接通到落账）
+===== diff -- CHANGELOG.md (remote main 8ef8e599 -> local, pushed as 0c1bcf6b + 6d9dbad4) =====
+--- /tmp/p0r2-before/CHANGELOG.md	2026-12-08 05:30:07.278367595 +0000
++++ CHANGELOG.md	2026-12-08 05:32:46.646643969 +0000
+@@ -21,3 +21,20 @@
+ 
+ ### Verification
+ - 本次为文档制度变更；不涉及执行器代码变更，未运行代码测试。
++
++### Fixed — P0 第二轮边界修正（2026-12-08）
++
++需求来源：`docs/reviews/2026-12-08-p0-round-2/README.md`（P0 第二轮复审任务单，复审基准 `2c0d7da9e3f65b1bda7ae674c34d694b2581bddf`）。
++
++- P0-1 评论状态判定：按钮证据只认 UI dump 中可点击的控件节点，或面板底部按钮行裁切后的 OCR 文本；任务说明正文含“发送评论”/“发表评论”不再误判为未完成按钮，无法区分按钮与正文时判状态不明、不点击、不累计确认失败。执行器按钮定位同步改为只匹配可点击节点。
++- P0-2 ADB tap 异常：点击结果记为不确定，不再重复点击同一按钮、不重试消除不确定；只做只读复核，复核显示已参与则记成功，仍无法确认时记“状态不明”安全退出，不累计确认失败。
++- P0-3 `idle_browse()`：滑动抛异常/超时或时间源异常时立即安全停止本轮，不再滑动或等待；测试替身 `FakeAdb.swipe` 可模拟滑动耗时，验证滑动后重算剩余时间与截止边界。
++- 影响文件：`douyin_fudai_runner.py`、`test_runner.py`、`docs/RULES.md`、`docs/TROUBLESHOOTING.md`、`README.md`（测试数 77 → 91）。
++- 关联提交：P0 第二轮边界修正提交，SHA `0c1bcf6bbfb7f7c01de60603771c3c784a30743c`。
++
++### Verification — P0 第二轮（2026-12-08）
++
++- 系统 Python：`python3 -m unittest test_statistics_core test_runner test_build_fudai_xlsx -v`，91 个测试全部通过，退出码 0。
++- RapidOCR venv（`.venv-rapidocr/bin/python`）：同命令，91 个测试全部通过，退出码 0。
++- Staging 目录（`~/workspace/douyin-fudai-github`）即本次工作目录；live 目录未改动。
++- 未做真机验证；测试替身通过不等于真机测试通过。
+===== diff -- docs/DEVELOPMENT_HISTORY.md (remote main 8ef8e599 -> local, pushed as 0c1bcf6b + 6d9dbad4) =====
+--- /tmp/p0r2-before/docs/DEVELOPMENT_HISTORY.md	2026-12-08 05:30:09.024644592 +0000
++++ docs/DEVELOPMENT_HISTORY.md	2026-12-08 05:32:46.646643969 +0000
+@@ -62,3 +62,42 @@
+ - **原因**：确保后续 ChatGPT、Grok 与人工接手时能追溯需求演变、设计取舍、代码变化、测试和问题修复，避免只看到最新状态而丢失决策过程。
+ - **验证**：本次为文档变更；不涉及执行器代码变更，未运行代码测试。
+ - **遗留问题**：后续需依据 Git 提交历史核对早期迭代，并在每次新变更时即时追加记录。
++
++### 2026-12-08 13:20｜P0-round-2｜P0 第二轮边界修正
++
++- **类型**：缺陷修复 / 代码 / 测试 / 文档
++- **来源**：P0 第二轮复审任务单 `docs/reviews/2026-12-08-p0-round-2/README.md`（复审基准 `2c0d7da9e3f65b1bda7ae674c34d694b2581bddf`；执行时远程 main 最新 HEAD 为 `8ef8e59904834729e20b575525fefc67b364ecfb`，含任务单文件本身及 CHANGELOG / DEVELOPMENT_HISTORY 制度文档，见附录提交对照）
++- **变更前**：
++  - `_classify_panel_state()` 对整段面板文本做按钮关键词包含匹配，任务说明正文含“发送评论”/“发表评论”会被误判为未完成按钮。
++  - `participate()` 里 ADB tap 抛异常后循环回面板复核，仍读到 `not_done` 就会再次点击同一按钮。
++  - `idle_browse()` 里滑动或时间源抛异常会直接抛出，未做安全停止；`FakeAdb.swipe` 立即返回、不推进模拟时间，测试无法证明滑动耗时后仍遵守截止边界。
++- **变更后**：
++  - P0-1：新增 `Adb.ui_dump_button_nodes()` / `find_button_in_ui_dump()`（只认 `clickable="true"` 或 Button 类节点）；`_classify_panel_state(text, button_texts="")` 的按钮分支只看 `button_texts`（可点击节点文本或按钮行裁切 OCR 文本）；新增 `_panel_button_texts()` / `_read_panel_state()`；`_find_comment_button()` 的 UI dump 搜索同步改为只匹配按钮节点。
++  - P0-2：新增 `_observe_after_uncertain_tap()`；tap 异常后结果记不确定，不再点击同一按钮、不重试，只做只读复核，复核见已参与则记成功，否则记“状态不明”退出，不累计确认失败。
++  - P0-3：`idle_browse()` 的 `now()` / `swipe()` / `sleep()` 调用包异常保护，任一异常立即安全停止本轮；`FakeAdb.swipe` 增加 `swipe_seconds` + `advance_time`，可模拟滑动耗时。
++  - 文档同步：`docs/RULES.md` §2、§8 与 `docs/TROUBLESHOOTING.md` 补记三条新规则；`README.md` 测试数 77 → 91。
++- **原因与决策依据**：第二轮复审发现的三处边界问题（误判、重复点击、滑动耗时未验证），按任务单要求只修这三项，不动 P1、不操作手机、不创建小米/红米授权、仓库保持 Public。
++- **影响范围**：`douyin_fudai_runner.py`、`test_runner.py`、`docs/RULES.md`、`docs/TROUBLESHOOTING.md`、`README.md`、`CHANGELOG.md`、本文件。
++- **验证方式与结果**：系统 Python 与 RapidOCR venv 各跑 `python3 -m unittest test_statistics_core test_runner test_build_fudai_xlsx -v`，91 个测试全部通过（上一轮 77 个，新增 14 个），退出码均为 0。测试在 staging 目录执行；未做真机验证，测试替身通过不等于真机测试通过。上一轮执行方报告的 77 项通过未经本次复现不得写成已独立验证——本次只报告本次实际跑出的结果；本次基线复跑同样为 77 项通过（修改前）。
++- **遗留问题 / 风险**：
++  - UI dump 按钮节点依赖 `clickable="true"` 或 Button 类；若真机上面板按钮实际不可点击属性缺失，会退到按钮行 OCR 定位，未经真机验证。
++  - `_panel_button_texts()` 在 UI dump 无按钮节点时才调按钮行 OCR；UI dump 可用时每次状态不明复核会多跑一次 dump（耗时约 1–2 秒），仅发生在状态不明路径。
++  - 滑动耗时在真机上的实际分布（ADB 往返 + 动画）未经实测，`IDLE_SWIPE_TIMEOUT_SECONDS = 10` 上限未变。
++- **关联记录**：P0 第二轮边界修正提交 `0c1bcf6bbfb7f7c01de60603771c3c784a30743c`。
++
++## 四、附录：已核实提交对照（历史补录）
++
++> 历史补录，依据为 2026-12-08 通过 GitHub `list_commits` 查询到的 main 分支提交（UTC 时间）。仅列出已核实的前 10 条；更早提交未在此核对，不推断、不补造。
++
++| SHA（短） | 时间（UTC） | 提交信息 |
++|---|---|---|
++| `8ef8e59` | 2026-12-08 04:31:19 | docs: add 2026-12-08 P0 round-two DeepSeek task brief |
++| `d01da29` | 2026-12-08 04:27:19 | docs: document GitHub iteration archive policy |
++| `8371c48` | 2026-12-08 04:27:17 | docs: require complete iteration history in project rules |
++| `fad2057` | 2026-12-08 04:26:59 | docs: add development history and decision log |
++| `5aa4750` | 2026-12-08 04:26:57 | docs: add project changelog |
++| `2c0d7da` | 2026-12-08 03:47:03 | P0 最终修正：评论未完成判定收紧（裸“任务”不算）、面板读取异常统一归状态不明、刷视频截止时间控制（2026-12-08） |
++| `58b1272` | 2026-12-08 02:36:05 | P0 复审修正：空档循环扫描到开奖前2分钟、评论三状态显式判定、森觅排除进代码、设备停用保护默认拒绝、Excel 输出相对路径可配置（2026-12-08） |
++| `0d5390b` | 2026-12-08 02:15:44 | P0 修复：iPhone-only 默认＋小米/红米 2 小时持久化临时授权、空档条件扫描、评论三状态 3 次确认失败放弃、Excel 正式入口改读台账、规则文档同步（2026-12-08） |
++| `defdc78` | 2026-12-08 01:42:58 | 抖音福袋项目全量更新：RapidOCR 执行器、换机分析、台账归档、Excel 生成脚本与配置（快照 2026-12-08） |
++| `d43566b` | 2026-12-07 03:55:40 | 规则定夺：一键评论失灵时不手动输入，只用一键评论（2026-12-07 11:55） |
