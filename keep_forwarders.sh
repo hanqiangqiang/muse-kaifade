@@ -21,3 +21,9 @@ ensure() {
 
 ensure "100.79.66.116" 15560 "/tmp/forward-k100-keeper.log" "adb_tailscale_forward.py 100.79.66.11[6]"
 ensure "100.109.174.37" 15559 "/tmp/forward-huawei-keeper.log" "adb_tailscale_forward.py 100.109.174.3[7]"
+
+# 2026-12-13: also keep the Windows channel keeper alive (15561/15564/15565
+# second-level reconnect). It does not touch 15559/15560 above.
+if ! pgrep -f "channel_keeper[.]sh" >/dev/null 2>&1; then
+  (nohup bash "$HOME/workspace/douyin-fudai/channel_keeper.sh" >/tmp/channel-keeper.out 2>&1 &)
+fi

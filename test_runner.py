@@ -7,21 +7,30 @@ countdown parsing, and ledger row format.
 """
 
 import os
+import subprocess
+import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
 from douyin_fudai_runner import (
+    DEVICE_PROFILES,
     Adb,
     Runner,
     check_eligible,
+    device_serials,
+    device_state,
+    find_badge_side,
     gap_action,
+    is_device_online,
     is_eligible_prize,
     parse_participants,
     participation_row,
+    resolve_device_profile,
+    validate_device_profile,
 )
-from statistics_core import Decision, Observation
+from statistics_core import Decision, Observation, ScheduleItem
 
 NOW = datetime(2026, 12, 7, 10, 0, 0)
 
@@ -65,12 +74,21 @@ class FakeAdb(Adb):
 
 
 class FakeOcr:
-    """Scripted OCR: texts cycle per screenshot, find() answers by needle."""
+    """Scripted OCR: texts cycle per screenshot, find() answers by needle.
 
-    def __init__(self, texts, finds=None):
+    ``boxes`` (needle -> list of (text, x, y, conf)) feeds find_all(),
+    used by the entry code to tell a host name row from a promo
+    banner on the live list. The room-identity gate reads the top
+    band via text(), so find_all is list-only and needs no
+    per-call sequencing.
+    """
+
+    def __init__(self, texts, finds=None, boxes=None):
         self.texts = list(texts)
         self.finds = finds or {}
+        self.boxes = boxes or {}
         self.calls = 0
+        self.find_all_calls = 0
 
     def text(self, png: bytes) -> str:
         self.calls += 1
@@ -80,6 +98,14 @@ class FakeOcr:
 
     def find(self, png: bytes, needle: str):
         return self.finds.get(needle)
+
+    def find_all(self, png: bytes, needle: str):
+        self.find_all_calls += 1
+        seq = self.boxes.get(needle)
+        if seq is None:
+            hit = self.finds.get(needle)
+            return [(needle, hit[0], hit[1], 0.99)] if hit else []
+        return list(seq)
 
 
 def make_runner(ocr, ledger="/tmp/test-ledger.md"):
@@ -134,23 +160,25 @@ class EligibilityTests(unittest.TestCase):
     def test_iphone_eligible(self):
         self.assertTrue(is_eligible_prize("一等奖 iPhone 18 Pro"))
 
-    def test_redmi_and_xiaomi_eligible_by_default(self):
-        # Prize scope (user 2026-12-08 17:18): any phone is drawn.
-        # The 2-hour Xiaomi/Redmi temporary authorization is abolished.
-        self.assertTrue(is_eligible_prize("一等奖 红米 14C"))
-        self.assertTrue(is_eligible_prize("一等奖 小米 15"))
-        self.assertFalse(is_eligible_prize("REDMI Pad"))
+    def test_other_phones_skipped_by_default(self):
+        self.assertFalse(is_eligible_prize("一等奖 红米 14C"))
+        self.assertFalse(is_eligible_prize("一等奖 小米 15"))
+        self.assertTrue(is_eligible_prize("一等奖 红米 14C", include_other_phones=True))
+        self.assertTrue(is_eligible_prize("一等奖 小米 15", include_other_phones=True))
+        self.assertFalse(is_eligible_prize("REDMI Pad", include_other_phones=True))
+
+    def test_macbook_is_eligible(self):
+        self.assertTrue(is_eligible_prize("一等奖 Apple MacBook Pro"))
+        self.assertTrue(is_eligible_prize("一等奖 苹果笔记本电脑"))
 
     def test_other_prizes_not_eligible(self):
         self.assertFalse(is_eligible_prize("一等奖 拍立得"))
         self.assertFalse(is_eligible_prize("一等奖 复古 CCD 相机"))
         self.assertFalse(is_eligible_prize("一等奖 Pocket4 云台相机"))
 
-    def test_redmi_observation_is_eligible_by_default(self):
+    def test_redmi_observation_is_skipped_by_default(self):
         obs = Observation("广东夫妇", NOW, ocr_text="红米 14C 福袋 02:00")
-        self.assertEqual(
-            check_eligible(obs).decision, Decision.ELIGIBLE
-        )
+        self.assertEqual(check_eligible(obs).decision, Decision.SKIP)
 
     def test_redmi_with_watch_time_is_skipped(self):
         result = check_eligible(
@@ -164,23 +192,37 @@ class EligibilityTests(unittest.TestCase):
         )
         self.assertEqual(result.decision, Decision.NEEDS_CONFIRMATION)
 
+    def test_one_diamond_paid_is_flagged_not_auto_paid(self):
+        # 1 钻石可直接付，但支付按钮尚无实测依据，不得猜测点击：
+        # 仍返回确认，并把金额写进原因里。
+        from douyin_fudai_runner import paid_diamond_amount
+
+        self.assertEqual(paid_diamond_amount("送出 1 钻石礼物参与"), 1.0)
+        self.assertEqual(paid_diamond_amount("任务：送 5 钻石礼物"), 5.0)
+        self.assertIsNone(paid_diamond_amount("发送评论即可参与"))
+        result = check_eligible(
+            Observation("某直播间", NOW, ocr_text="iPhone 福袋 送 1 钻石礼物 03:00")
+        )
+        self.assertEqual(result.decision, Decision.NEEDS_CONFIRMATION)
+        self.assertIn("1 钻石", result.reasons[0])
+
+    def test_over_one_diamond_paid_must_ask(self):
+        result = check_eligible(
+            Observation("某直播间", NOW, ocr_text="iPhone 福袋 送 10 钻石礼物 03:00")
+        )
+        self.assertEqual(result.decision, Decision.NEEDS_CONFIRMATION)
+        self.assertIn("超过 1 钻石", result.reasons[0])
+
 
 class GapTests(unittest.TestCase):
-    def test_gap_over_two_minutes_scans(self):
-        self.assertEqual(gap_action(180.0), "scan")
-        self.assertEqual(gap_action(120.0), "scan")
-        self.assertEqual(gap_action(180.0, has_target_room=True), "scan")
+    def test_gap_over_five_minutes_scans(self):
+        self.assertEqual(gap_action(301.0), "scan")
+        self.assertEqual(gap_action(600.0), "scan")
 
-    def test_short_gap_goes_direct(self):
-        self.assertEqual(gap_action(119.0), "go_direct")
+    def test_five_minutes_or_less_goes_direct(self):
+        self.assertEqual(gap_action(300.0), "go_direct")
+        self.assertEqual(gap_action(180.0), "go_direct")
         self.assertEqual(gap_action(30.0), "go_direct")
-        self.assertEqual(gap_action(30.0, has_target_room=False), "go_direct")
-
-    def test_gap_without_target_room_allows_browsing(self):
-        # User 2026-12-08: browsing is allowed ONLY when no live target
-        # (iPhone) room exists; with a target room the gap is for scanning.
-        self.assertEqual(gap_action(180.0, has_target_room=False), "browse")
-        self.assertEqual(gap_action(120.0, has_target_room=False), "browse")
 
 
 class ParsingTests(unittest.TestCase):
@@ -204,8 +246,11 @@ class ParticipationTests(unittest.TestCase):
         button_xml = _dump_xml(
             _dump_node("一键发表评论", True, "[100,1150][620,1250]")
         )
+        # GPT-6 闭环验收：成功必须同时有“任务已完成 等待开奖”和
+        # “请勿离开直播间”两项证据，缺一项不算成功。
         completed_xml = _dump_xml(
             _dump_node("任务已完成 等待开奖", False, "[100,500][620,560]")
+            + _dump_node("请勿离开直播间", False, "[100,600][620,660]")
         )
         runner = Runner(
             adb=DumpXmlAdb(button_xml, completed_xml),
@@ -220,8 +265,8 @@ class ParticipationTests(unittest.TestCase):
 
     def test_participated_stops_tapping_immediately(self):
         # Three states (user 2026-12-08): already participated -> stop
-        # at once, no tap at all.
-        ocr = FakeOcr(["福袋面板 任务已完成 等待开奖"])
+        # at once, no tap at all. GPT-6 闭环验收：两项成功证据须同时有。
+        ocr = FakeOcr(["福袋面板 任务已完成 等待开奖 请勿离开直播间"])
         runner = make_runner(ocr)
         with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
             self.assertEqual(runner.participate("琦儿"), "participated")
@@ -458,8 +503,10 @@ class ParticipationTests(unittest.TestCase):
             _dump_node("一键发表评论", True, "[100,900][620,980]")
             + _dump_node("超级福袋", False, "[10,20][100,80]")
         )
+        # GPT-6 闭环验收：成功必须同时有两项证据。
         completed_xml = _dump_xml(
             _dump_node("任务已完成 等待开奖", False, "[100,500][620,560]")
+            + _dump_node("请勿离开直播间", False, "[100,600][620,660]")
         )
         runner = Runner(
             adb=DumpXmlAdb(button_xml, completed_xml),
@@ -642,135 +689,40 @@ class TapExceptionTests(unittest.TestCase):
 
 
 class HandleGapTests(unittest.TestCase):
-    """handle_gap() is wired into main(): scan / browse / go_direct.
-
-    P0 fix 2026-12-08: scanning is a real loop, not one pass. The
-    fake clock advances on every read, like wall-clock time passing
-    while real scans run.
-    """
-
     def _runner_with_scan(self, assessments):
-        ocr = FakeOcr(["福袋面板"])
-        runner = make_runner(ocr)
+        runner = make_runner(FakeOcr(["福袋面板"]))
         scanned = []
-        browsed = []
+        runner.scan_follow_list = lambda rooms: (scanned.append(list(rooms)) or assessments)
+        return runner, scanned
 
-        def fake_scan(rooms):
-            scanned.append(list(rooms))
-            return assessments
-
-        runner.scan_follow_list = fake_scan
-        runner.idle_browse = lambda seconds: browsed.append(seconds)
-        return runner, scanned, browsed
-
-    @staticmethod
-    def _advancing_clock(start, step_seconds=60):
-        """A clock that moves forward on every read."""
-        state = {"t": start}
-
-        def clock():
-            t = state["t"]
-            state["t"] = t + timedelta(seconds=step_seconds)
-            return t
-
-        return clock
-
-    def test_short_gap_goes_direct_without_scanning_or_browsing(self):
-        from douyin_fudai_runner import check_eligible
-
-        runner, scanned, browsed = self._runner_with_scan([])
+    def test_no_known_round_scans(self):
+        runner, scanned = self._runner_with_scan([])
         with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
-            action = runner.handle_gap(
-                ["琦儿"], NOW + timedelta(seconds=60), now=NOW
-            )
+            action = runner.handle_gap(["主播A"], None, now=NOW)
+        self.assertEqual(action, "scan_empty")
+        self.assertEqual(len(scanned), 1)
+
+    def test_empty_scan_has_ten_minute_cooldown(self):
+        runner, scanned = self._runner_with_scan([])
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            first = runner.handle_gap(["主播A"], None, now=NOW)
+            second = runner.handle_gap(["主播A"], None, now=NOW + timedelta(minutes=5))
+        self.assertEqual(first, "scan_empty")
+        self.assertEqual(second, "cooldown")
+        self.assertEqual(len(scanned), 1)
+
+    def test_next_opening_within_five_minutes_goes_direct(self):
+        runner, scanned = self._runner_with_scan([])
+        action = runner.handle_gap(["主播A"], NOW + timedelta(minutes=4), now=NOW)
         self.assertEqual(action, "go_direct")
         self.assertEqual(scanned, [])
-        self.assertEqual(browsed, [])
 
-    def test_gap_with_target_room_scans_continuously_until_two_minutes_before(self):
-        # Target room live, 300 s gap, clock +60 s per read:
-        # scan at 300 s -> 240 s left, scan -> 180 s, scan -> 120 s
-        # left -> stop. Exactly 3 scan passes, no browsing, and no
-        # scan after the 2-minute mark.
-        runner, scanned, browsed = self._runner_with_scan(
-            [
-                check_eligible(
-                    Observation("琦儿", NOW, ocr_text="iPhone 17 福袋 05:00")
-                )
-            ]
-        )
+    def test_next_opening_over_five_minutes_scans(self):
+        runner, scanned = self._runner_with_scan([])
         with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
-            action = runner.handle_gap(
-                ["琦儿"],
-                NOW + timedelta(seconds=300),
-                clock=self._advancing_clock(NOW, 60),
-            )
-        self.assertEqual(action, "scan")
-        self.assertEqual(len(scanned), 3)
-        self.assertEqual(browsed, [])
-
-    def test_gap_without_target_room_browse_uses_post_scan_remaining(self):
-        # No target room, 300 s gap, clock +60 s per read: the scan
-        # pass itself takes 60 s, so the browse time must be computed
-        # from the POST-scan remaining (240 - 120 = 120 s), NOT from
-        # the pre-scan gap (300 - 120 = 180 s).
-        runner, scanned, browsed = self._runner_with_scan([])
-        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
-            action = runner.handle_gap(
-                ["琦儿"],
-                NOW + timedelta(seconds=300),
-                clock=self._advancing_clock(NOW, 60),
-            )
-        self.assertEqual(action, "browse")
+            action = runner.handle_gap(["主播A"], NOW + timedelta(minutes=8), now=NOW)
+        self.assertEqual(action, "scan_empty")
         self.assertEqual(len(scanned), 1)
-        self.assertEqual(browsed, [120.0])
-
-    def test_browse_duration_recomputed_after_long_scan(self):
-        # Same rule, longer scan: 300 s gap, scan takes 150 s, so the
-        # browse is 150 - 120 = 30 s, not 180 s.
-        runner, scanned, browsed = self._runner_with_scan([])
-        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
-            action = runner.handle_gap(
-                ["琦儿"],
-                NOW + timedelta(seconds=300),
-                clock=self._advancing_clock(NOW, 150),
-            )
-        self.assertEqual(action, "browse")
-        self.assertEqual(browsed, [30.0])
-
-    def test_no_browse_when_scan_ends_within_two_minutes(self):
-        # Scan takes 240 s of a 300 s gap: only 60 s remain, so stop
-        # scanning and browse nothing (browse would be <= 0).
-        runner, scanned, browsed = self._runner_with_scan([])
-        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
-            action = runner.handle_gap(
-                ["琦儿"],
-                NOW + timedelta(seconds=300),
-                clock=self._advancing_clock(NOW, 240),
-            )
-        self.assertEqual(action, "scan")
-        self.assertEqual(len(scanned), 1)
-        self.assertEqual(browsed, [])
-
-    def test_frozen_clock_scan_loop_terminates(self):
-        # Backstop: even if the clock never advances, the loop ends
-        # after MAX_GAP_SCAN_PASSES passes instead of looping forever.
-        from douyin_fudai_runner import MAX_GAP_SCAN_PASSES
-
-        runner, scanned, browsed = self._runner_with_scan(
-            [
-                check_eligible(
-                    Observation("琦儿", NOW, ocr_text="iPhone 17 福袋 05:00")
-                )
-            ]
-        )
-        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
-            action = runner.handle_gap(
-                ["琦儿"], NOW + timedelta(seconds=300), now=NOW
-            )
-        self.assertEqual(action, "scan")
-        self.assertEqual(len(scanned), MAX_GAP_SCAN_PASSES)
-        self.assertEqual(browsed, [])
 
 
 class ExclusionTests(unittest.TestCase):
@@ -788,7 +740,7 @@ class ExclusionTests(unittest.TestCase):
             scanned = []
             logs = []
             runner.log = lambda msg: logs.append(msg)
-            runner.scan_room = lambda room: (
+            runner.process_room = lambda room: (
                 scanned.append(room)
                 or check_eligible(
                     Observation(room, NOW, ocr_text="iPhone 17 福袋 05:00")
@@ -852,6 +804,9 @@ class DeviceGateTests(unittest.TestCase):
             mock.patch("douyin_fudai_runner.RapidOcr"),
             mock.patch("douyin_fudai_runner.Runner") as mock_runner_cls,
         ):
+            mock_adb.return_value.devices.return_value = (
+                "List of devices attached\nfake-device\tdevice\n"
+            )
             mock_runner_cls.return_value.run_round.return_value = None
             rc = main(["--rooms", "琦儿", "--allow-run", "--once"])
         self.assertEqual(rc, 0)
@@ -867,6 +822,9 @@ class DeviceGateTests(unittest.TestCase):
             mock.patch("douyin_fudai_runner.RapidOcr"),
             mock.patch("douyin_fudai_runner.Runner") as mock_runner_cls,
         ):
+            mock_adb.return_value.devices.return_value = (
+                "List of devices attached\nfake-device\tdevice\n"
+            )
             mock_runner_cls.return_value.run_round.return_value = None
             rc = main(["--rooms", "琦儿", "--once"])
         self.assertEqual(rc, 0)
@@ -904,10 +862,17 @@ class DeviceGateTests(unittest.TestCase):
             mock.patch("douyin_fudai_runner.RapidOcr"),
             mock.patch("douyin_fudai_runner.Runner") as mock_runner_cls,
         ):
+            mock_adb.return_value.devices.return_value = (
+                "List of devices attached\nfake-device\tdevice\n"
+            )
             mock_runner_cls.return_value.run_round.return_value = None
+            # 已校准且字段完整的配置才放行。mate20pro 当前缺三个
+            # 进房键（坐标待独立 profile 对话确认，GPT-6 裁决
+            # 2026-12-12），会被启动前配置预检拒绝，见
+            # ConfigPrecheckTests；此处用完整的红米配置验证放行路径。
             rc = main([
                 "--rooms", "琦儿", "--allow-run", "--once",
-                "--device-profile", "mate20pro",
+                "--device-profile", "redmi-k100",
             ])
         self.assertEqual(rc, 0)
         mock_adb.assert_called_once()
@@ -924,6 +889,12 @@ class DeviceGateTests(unittest.TestCase):
         self.assertEqual(DEVICE_PROFILES["ace6"]["screen"], (1272, 2800))
         self.assertFalse(DEVICE_PROFILES["ace6"]["calibrated"])
         self.assertIsNone(DEVICE_PROFILES["ace6"]["bag_icon_candidates"])
+        # redmi-k100 (GPT-6 第二轮)：实测密度 292，不得留 None；
+        # 头像圈列坐标集中在配置里，不散落在函数中。
+        redmi = resolve_device_profile("redmi-k100")
+        self.assertEqual(redmi["density"], 292)
+        self.assertEqual(redmi["live_list_avatar_x"], (60, 430))
+        self.assertEqual(redmi["live_list_avatar_column_split_x"], 360)
         with self.assertRaises(ValueError):
             resolve_device_profile("ace6")
         with self.assertRaises(ValueError):
@@ -1327,6 +1298,1519 @@ class LedgerTests(unittest.TestCase):
         self.assertTrue(row.startswith("| 2026-12-07 08:01:24 | 王一楠 | iPhone 17 |"))
         self.assertIn("未中奖", row)
         self.assertTrue(row.endswith("|\n"))
+
+
+class RedmiProfileTests(unittest.TestCase):
+    """GPT-6 裁决 2026-12-10：红米 profile 就地修正 redmi-k100，
+    坐标以台账实测为准；main 与 Runner 默认同步为红米。"""
+
+    def test_redmi_profile_values_match_ledger(self):
+        profile = resolve_device_profile("redmi-k100")
+        self.assertEqual(profile["screen"], (720, 1560))
+        self.assertEqual(profile["density"], 292)
+        # 台账 2026-12-09 20:43-20:54 实测：徽章 (50,350)/(130,350)，
+        # 购物车 (410,1405)；Grok 的右徽章 140 只作待验证备选。
+        self.assertEqual(
+            profile["bag_icon_candidates"], [(50, 350), (130, 350)]
+        )
+        self.assertEqual(profile["cart_tap"], (410, 1405))
+        # 2026-12-10 Stage A 复测：快路径（直接 shell screencap）
+        # 均值 8.1 秒，旧 exec-out 路径均值 27.3 秒作回退。
+        self.assertEqual(profile["screenshot_round_trip_seconds"], 8.0)
+        self.assertTrue(profile["calibrated"])
+
+    def test_redmi_underscore_name_normalises(self):
+        self.assertIs(
+            resolve_device_profile("redmi_k100"),
+            resolve_device_profile("redmi-k100"),
+        )
+        # DEVICE_PROFILES 里只能有一个红米键。
+        self.assertNotIn("redmi_k100", DEVICE_PROFILES)
+
+    def test_startup_log_prints_normalised_name(self):
+        # 新对话 GPT 验收补充：用 redmi_k100 启动时，日志必须打印
+        # 归一化后的 redmi-k100，不能打印原始输入。
+        import io
+        from contextlib import redirect_stdout
+
+        from douyin_fudai_runner import main
+
+        with (
+            mock.patch("douyin_fudai_runner.Adb") as mock_adb,
+            mock.patch("douyin_fudai_runner.RapidOcr"),
+            mock.patch("douyin_fudai_runner.Runner") as mock_runner_cls,
+        ):
+            mock_adb.return_value.devices.return_value = (
+                "List of devices attached\nfake-device\tdevice\n"
+            )
+            mock_runner_cls.return_value.run_round.return_value = None
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = main([
+                    "--rooms", "琦儿", "--allow-run", "--once",
+                    "--device-profile", "redmi_k100",
+                ])
+        self.assertEqual(rc, 0)
+        self.assertIn("设备配置：redmi-k100 ", buf.getvalue())
+        self.assertNotIn("redmi_k100", buf.getvalue())
+
+    def test_archive_fields_exist_but_are_not_production_keys(self):
+        profile = resolve_device_profile("redmi-k100")
+        archive = profile["archive_unverified"]
+        self.assertEqual(archive["comment_tap"], (360, 1345))
+        self.assertEqual(archive["exit_x"], (690, 200))
+        self.assertEqual(archive["bag_icon_right_alt"], (140, 350))
+        # 档案段不在顶层：生产路径读不到 comment_tap / exit_x。
+        self.assertNotIn("comment_tap", profile)
+        self.assertNotIn("exit_x", profile)
+
+    def test_defaults_are_redmi_in_runner_and_main(self):
+        runner = make_runner(FakeOcr([""]))
+        self.assertIs(runner.device_profile, DEVICE_PROFILES["redmi-k100"])
+        from douyin_fudai_runner import main
+
+        with (
+            mock.patch("douyin_fudai_runner.Adb") as mock_adb,
+            mock.patch("douyin_fudai_runner.RapidOcr"),
+            mock.patch("douyin_fudai_runner.Runner") as mock_runner_cls,
+        ):
+            mock_adb.return_value.devices.return_value = (
+                "List of devices attached\nfake-device\tdevice\n"
+            )
+            mock_runner_cls.return_value.run_round.return_value = None
+            # 不传 --device-profile：默认必须是红米，不是华为。
+            rc = main(["--rooms", "琦儿", "--allow-run", "--once"])
+        self.assertEqual(rc, 0)
+        _, kwargs = mock_runner_cls.call_args
+        self.assertIs(kwargs["device_profile"], DEVICE_PROFILES["redmi-k100"])
+
+
+class AppendParticipationTests(unittest.TestCase):
+    """GPT-6 第二轮 Stage 1/5B：append_participation() 真实写入，
+    不 Mock 记账；成功/失败分支都真实执行。同房同开奖的去重
+    按 GPT-6 第三轮改：取消拦截、只留诊断，第二次仍写入。"""
+
+    def _item(self):
+        obs = Observation(
+            "刘媛媛", NOW, ocr_text="iPhone 17 福袋 05:00",
+            prize_text="iPhone 17", conditions_text="仅发送指定评论",
+            countdown_seconds=300.0,
+        )
+        assessment = check_eligible(obs)
+        self.assertEqual(assessment.decision, Decision.ELIGIBLE)
+        return ScheduleItem(
+            room="刘媛媛", opening_at=obs.opening_at, return_at=NOW,
+            lead_seconds=0.0, idle_seconds=0.0, assessment=assessment,
+        )
+
+    def test_append_participation_writes_real_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "ledger.md"
+            runner = make_runner(FakeOcr([""]), ledger=str(ledger))
+            runner.append_participation(
+                self._item(), NOW, "已参与，待查"
+            )
+            text = ledger.read_text(encoding="utf-8")
+            self.assertIn("刘媛媛", text)
+            self.assertIn("iPhone 17", text)
+            self.assertIn("已参与，待查", text)
+
+    def test_record_participation_duplicate_writes_with_diagnostic(self):
+        # GPT-6 第三轮（2026-12-10）：同房同开奖去重取消拦截、只留
+        # 诊断——第二次仍写入（失败首试后成功重试的记录不能丢）。
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "ledger.md"
+            logs = []
+            runner = make_runner(FakeOcr([""]), ledger=str(ledger))
+            runner.log = lambda msg: logs.append(msg)
+            item = self._item()
+            self.assertTrue(
+                runner._record_participation(item, NOW, "已参与，待查")
+            )
+            self.assertTrue(
+                runner._record_participation(item, NOW, "已参与，待查")
+            )
+            rows = ledger.read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(rows), 2)
+            self.assertTrue(any("重复记账诊断" in m for m in logs))
+
+    def test_record_participation_failure_returns_false_not_raise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 台账目录不存在：写盘失败必须返回 False、不崩溃、不谎报成功。
+            ledger = Path(tmp) / "missing" / "ledger.md"
+            runner = make_runner(FakeOcr([""]), ledger=str(ledger))
+            self.assertFalse(
+                runner._record_participation(
+                    self._item(), NOW, "未确认参加", participated="否"
+                )
+            )
+
+    def test_append_participation_dry_run_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "ledger.md"
+            runner = make_runner(FakeOcr([""]), ledger=str(ledger))
+            runner.dry_run = True
+            runner.append_participation(self._item(), NOW, "已参与，待查")
+            self.assertFalse(ledger.exists())
+
+
+def _real_png():
+    import io
+
+    from PIL import Image
+
+    img = Image.new("RGB", (720, 1560), "white")
+    # 2026-12-10 leave-room 修复：ScriptedAdb 的截图模拟“房内左上角
+    # 有粉色礼物徽章”，这样 open_bag_panel() 的徽章颜色门禁会放行
+    # 左侧候选坐标；无徽章的分支由 BadgeSideTests 的合成图覆盖。
+    for x in range(30, 81):
+        for y in range(300, 361):
+            img.putpixel((x, y), (255, 90, 200))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class ScriptedAdb(DumpXmlAdb):
+    """Dump-driven ADB with tap-accurate page changes, for the
+    single-entry integration tests (GPT-6 第二轮 C).
+
+    The dump starts as the “正在直播” list page. Tapping the avatar
+    circle flips it to the room page; tapping the comment button
+    flips it to the completed panel. Bag-icon taps change nothing.
+    Screenshots return a real PNG so downscale_png() works.
+    """
+
+    def __init__(self, list_xml, room_xml, completed_xml=None,
+                 avatar_xy=None, button_xy=None, avatar_tap_flips=True):
+        super().__init__(list_xml, completed_xml)
+        self.list_xml = list_xml
+        self.room_xml = room_xml
+        self.avatar_xy = avatar_xy
+        self.button_xy = button_xy
+        self.avatar_tap_flips = avatar_tap_flips
+
+    def screencap_png(self):
+        return _real_png()
+
+    def tap(self, x, y):
+        FakeAdb.tap(self, x, y)
+        if self.avatar_xy is not None and (x, y) == self.avatar_xy:
+            if self.avatar_tap_flips:
+                self.dump_xml = self.room_xml
+        elif self.button_xy is not None and (x, y) == self.button_xy:
+            if self.completed_xml is not None:
+                self.dump_xml = self.completed_xml
+
+    def swipe(self, x1, y1, x2, y2, ms=300, timeout=10.0):
+        FakeAdb.swipe(self, x1, y1, x2, y2, ms, timeout)
+        # 300 ms long-press on the avatar circle (x1 == x2, y1 == y2).
+        if (
+            self.avatar_xy is not None
+            and (x1, y1) == self.avatar_xy
+            and x1 == x2
+            and y1 == y2
+        ):
+            self.dump_xml = self.room_xml
+
+    def back(self):
+        # Back exits the room to the list page (the real dump changes).
+        FakeAdb.keyevent(self, 4)
+        self.dump_xml = self.list_xml
+
+
+def _list_xml():
+    return _dump_xml(
+        _dump_node("返回", True, "[11,159][91,239]")
+        + _dump_node("正在直播", False, "[298,178][422,220]")
+    )
+
+
+def _room_xml_not_done():
+    return _dump_xml(
+        _dump_node("说点什么", False, "[100,1400][300,1450]")
+        + _dump_node("超级福袋", False, "[200,300][400,360]")
+        + _dump_node("任务 (1/2)", False, "[200,900][400,950]")
+        + _dump_node("一键发表评论", True, "[300,1300][420,1400]")
+    )
+
+
+def _room_xml_completed():
+    return _dump_xml(
+        _dump_node("任务已完成 等待开奖", False, "[200,900][500,950]")
+        + _dump_node("请勿离开直播间", False, "[200,1000][500,1050]")
+    )
+
+
+class FlakyDumpAdb(ScriptedAdb):
+    """ScriptedAdb whose UI dump read fails on chosen reads.
+
+    ``blank_reads`` holds the 1-based indices of ``cat`` reads that
+    return "" -- modelling uiautomator failing inside a live room
+    while the phone has in fact entered it.
+    """
+
+    def __init__(self, *args, blank_reads=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self.blank_reads = set(blank_reads)
+        self._dump_reads = 0
+
+    def shell(self, *args: str, timeout: float = 60.0) -> str:
+        if args and args[0] == "cat":
+            self._dump_reads += 1
+            if self._dump_reads in self.blank_reads:
+                return ""
+        return super().shell(*args, timeout=timeout)
+
+
+class SequencePngAdb(FakeAdb):
+    """Screenshots return PNGs from a list, in order, then repeat
+    the last. Models a badge appearing late (blank frames first,
+    then a pink badge). shot_count records how many fresh
+    screenshots were taken (each badge check must re-screenshot,
+    never reuse an old frame)."""
+
+    def __init__(self, pngs):
+        super().__init__()
+        self.pngs = list(pngs)
+        self.shot_count = 0
+
+    def screencap_png(self):
+        self.shot_count += 1
+        idx = min(self.shot_count - 1, len(self.pngs) - 1)
+        return self.pngs[idx]
+
+
+class BackSequenceAdb(DumpXmlAdb):
+    """Back presses advance the dump through a sequence. Models a
+    Back that first closes an overlay (dump stays a room) and only
+    then exits to the list."""
+
+    def __init__(self, xmls):
+        super().__init__(xmls[0])
+        self.xmls = list(xmls)
+        self.idx = 0
+
+    def keyevent(self, code: int) -> None:
+        super().keyevent(code)
+        if code == 4 and self.idx < len(self.xmls) - 1:
+            self.idx += 1
+            self.dump_xml = self.xmls[self.idx]
+
+
+class EnterRoomTests(unittest.TestCase):
+    """Avatar-circle entry (GPT-6 第二轮，第二阶段).
+
+    The live list page exposes no room-name text nodes, so the room
+    is found by OCR and entered via the avatar circle on the same
+    row: left column x=60, right column x=430.
+    """
+
+    def _enter_runner(self, finds, avatar_tap_flips=True, boxes=None):
+        from douyin_fudai_runner import DEVICE_PROFILES
+
+        adb = ScriptedAdb(
+            _list_xml(),
+            _room_xml_not_done(),
+            _room_xml_completed(),
+            avatar_xy=(60, 620),
+            button_xy=(360, 1350),
+            avatar_tap_flips=avatar_tap_flips,
+        )
+        if boxes is None:
+            # Default: one list-row box at the finds position.
+            boxes = {
+                name: [(name, x, y, 0.99)] for name, (x, y) in finds.items()
+            }
+        # Identity-gate text (top band) must name the target room.
+        room0 = next(iter(finds), "刘媛媛")
+        runner = Runner(
+            adb=adb,
+            ocr=FakeOcr(
+                [f"正在直播 {room0}", f"{room0} 2275"], boxes=boxes
+            ),
+            ledger_path=Path("/tmp/test-ledger.md"),
+            log=lambda *_: None,
+            device_profile=DEVICE_PROFILES["redmi-k100"],
+        )
+        runner.ocr.finds = finds
+        return runner
+
+    def test_left_column_avatar_long_press(self):
+        # 2026-12-10 Stage A：普通点按 3/3 失效，只用长按 300ms。
+        runner = self._enter_runner({"刘媛媛": (140, 620)})
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertTrue(runner.enter_room("刘媛媛"))
+        self.assertEqual(runner.adb.taps, [])
+        self.assertIn((60, 620, 60, 620, 300, 10.0), runner.adb.swipes)
+
+    def test_right_column_avatar_long_press(self):
+        runner = self._enter_runner({"彩虹夫妇": (500, 625)})
+        runner.adb.avatar_xy = (430, 625)
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertTrue(runner.enter_room("彩虹夫妇"))
+        self.assertEqual(runner.adb.taps, [])
+        self.assertIn((430, 625, 430, 625, 300, 10.0), runner.adb.swipes)
+
+    def test_long_press_enters_even_when_tap_would_not_flip(self):
+        # 普通点按不再尝试：即使 tap 不翻页，长按也能进房。
+        runner = self._enter_runner(
+            {"刘媛媛": (140, 620)}, avatar_tap_flips=False
+        )
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertTrue(runner.enter_room("刘媛媛"))
+        self.assertEqual(runner.adb.taps, [])
+        self.assertIn((60, 620, 60, 620, 300, 10.0), runner.adb.swipes)
+
+    def test_room_not_on_list_scrolls_then_gives_up(self):
+        runner = self._enter_runner({})
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertFalse(runner.enter_room("刘媛媛"))
+        self.assertEqual(runner.adb.taps, [])
+        # Two scrolls across three views, then stop: never tap blindly.
+        self.assertEqual(len(runner.adb.swipes), 2)
+        self.assertEqual(runner.adb.swipes[0][:4], (360, 1200, 360, 700))
+
+    def test_loading_wait_absorbs_transient_blank_read(self):
+        """GPT-6 裁决 2026-12-10：确认读数漏报一次（UI dump 在直播间
+        失败）是加载期常态，只等、不重 tap、不滑动、不退回列表；
+        下一次读数确认进房后一次长按即成功。"""
+        adb = FlakyDumpAdb(
+            _list_xml(),
+            _room_xml_not_done(),
+            _room_xml_completed(),
+            avatar_xy=(60, 620),
+            button_xy=(360, 1350),
+            blank_reads={3},  # 只漏掉长按后那一次确认读数
+        )
+        runner = Runner(
+            adb=adb,
+            ocr=FakeOcr(
+                ["正在直播 刘媛媛", "刘媛媛 说点什么 发送", "刘媛媛 2275"],
+                boxes={"刘媛媛": [("刘媛媛", 140, 620, 0.99)]},
+            ),
+            ledger_path=Path("/tmp/test-ledger.md"),
+            log=lambda *_: None,
+            device_profile=DEVICE_PROFILES["redmi-k100"],
+        )
+        runner.ocr.finds = {"刘媛媛": (140, 620)}
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertTrue(runner.enter_room("刘媛媛"))
+        self.assertEqual(runner.adb.taps, [])
+        # 只一次头像长按：加载等待吸掉了漏报，不退回、不重 tap、不滑动。
+        self.assertEqual(
+            [s[:4] for s in runner.adb.swipes], [(60, 620, 60, 620)]
+        )
+        self.assertNotIn(4, runner.adb.keys)
+
+    def test_ambiguous_name_row_refuses_to_tap(self):
+        """GPT-6 裁决：识别不到唯一可信名行就不点。两个同样可信的
+        名字行（横幅已排除）→ 不点按、不进房、只滑动换视图。"""
+        boxes = {
+            "刘媛媛": [
+                ("刘媛媛", 140, 620, 0.99),
+                ("刘媛媛", 500, 620, 0.99),
+            ]
+        }
+        runner = self._enter_runner({"刘媛媛": (140, 620)}, boxes=boxes)
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertFalse(runner.enter_room("刘媛媛"))
+        self.assertEqual(runner.adb.taps, [])
+        # 只滑动换视图，不点按：两次列表滑动。
+        self.assertEqual(len(runner.adb.swipes), 2)
+        self.assertEqual(runner.adb.swipes[0][:4], (360, 1200, 360, 700))
+
+    def test_banner_only_refuses_to_tap(self):
+        """只有横幅、没有名字行时不点按（17:30 闭环根因的反面）。"""
+        boxes = {
+            "彩虹夫妇": [
+                ("彩虹夫妇&学而思年终收官大促", 370, 764, 0.90)
+            ]
+        }
+        runner = self._enter_runner({"彩虹夫妇": (500, 625)}, boxes=boxes)
+        runner.adb.avatar_xy = (430, 625)
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertFalse(runner.enter_room("彩虹夫妇"))
+        self.assertEqual(runner.adb.taps, [])
+        self.assertEqual(len(runner.adb.swipes), 2)
+
+    def test_wrong_room_identity_blocks_entry(self):
+        """GPT-6 裁决：进房后身份核实是硬门禁。头像圈点到别家卡片
+        （列表重排后坐标过期），房内顶部栏没有目标房名 → 安全
+        退出、不开福袋、不记成功，进房返回 False。"""
+        adb = ScriptedAdb(
+            _list_xml(),
+            _dump_xml(
+                _dump_node("嘉之派", False, "[100,200][300,280]")
+                + _dump_node("说点什么", False, "[100,1400][300,1450]")
+            ),
+            _room_xml_completed(),
+            avatar_xy=(60, 620),
+            button_xy=(360, 1350),
+        )
+        runner = Runner(
+            adb=adb,
+            ocr=FakeOcr(
+                ["正在直播 刘媛媛", "嘉之派 2275"],
+                boxes={"刘媛媛": [("刘媛媛", 140, 620, 0.99)]},
+            ),
+            ledger_path=Path("/tmp/test-ledger.md"),
+            log=lambda *_: None,
+            device_profile=DEVICE_PROFILES["redmi-k100"],
+        )
+        runner.ocr.finds = {"刘媛媛": (140, 620)}
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertFalse(runner.enter_room("刘媛媛"))
+        self.assertEqual(runner.adb.taps, [])
+        # 一次长按进错房，随后一次返回键安全退出；绝无福袋点按。
+        self.assertEqual(
+            [s[:4] for s in runner.adb.swipes], [(60, 620, 60, 620)]
+        )
+        self.assertIn(4, runner.adb.keys)
+
+    def test_unknown_identity_blocks_entry(self):
+        """身份无法确认（房内读不到任何文字）也不许继续：安全退出。"""
+        adb = ScriptedAdb(
+            _list_xml(),
+            _room_xml_not_done(),
+            _room_xml_completed(),
+            avatar_xy=(60, 620),
+            button_xy=(360, 1350),
+        )
+        runner = Runner(
+            adb=adb,
+            ocr=FakeOcr(
+                ["正在直播 刘媛媛", ""],
+                boxes={"刘媛媛": [("刘媛媛", 140, 620, 0.99)]},
+            ),
+            ledger_path=Path("/tmp/test-ledger.md"),
+            log=lambda *_: None,
+            device_profile=DEVICE_PROFILES["redmi-k100"],
+        )
+        runner.ocr.finds = {"刘媛媛": (140, 620)}
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertFalse(runner.enter_room("刘媛媛"))
+        self.assertEqual(runner.adb.taps, [])
+        # 身份无法确认就不碰手机：不退回、不滑动、不点按。
+        self.assertEqual(runner.adb.keys, [])
+        self.assertEqual(runner.adb.swipes, [(60, 620, 60, 620, 300, 10.0)])
+        # 三次等待都重新读了页面（不复用旧状态），最终状态是候选房。
+        self.assertEqual(len(runner.last_entry_checks), 3)
+        self.assertEqual(runner.last_entry_state, "room_candidate")
+        self.assertEqual(runner.last_identity_status, "unknown")
+
+    def test_room_without_comment_box_confirmed_by_name(self):
+        """GPT-6 裁决 2026-12-10（修复进房状态漏判）：房内无“说点什么”
+        但有“本场点赞”时仍是房内，名字核实后确认进房。19:00 复测的
+        漏判就是过度依赖评论区输入框。"""
+        adb = ScriptedAdb(
+            _list_xml(),
+            _dump_xml(
+                _dump_node("本场点赞", False, "[100,1400][300,1450]")
+            ),
+            _room_xml_completed(),
+            avatar_xy=(60, 620),
+            button_xy=(360, 1350),
+        )
+        runner = Runner(
+            adb=adb,
+            ocr=FakeOcr(
+                ["正在直播 刘媛媛", "刘媛媛 2275"],
+                boxes={"刘媛媛": [("刘媛媛", 140, 620, 0.99)]},
+            ),
+            ledger_path=Path("/tmp/test-ledger.md"),
+            log=lambda *_: None,
+            device_profile=DEVICE_PROFILES["redmi-k100"],
+        )
+        runner.ocr.finds = {"刘媛媛": (140, 620)}
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertTrue(runner.enter_room("刘媛媛"))
+        self.assertEqual(runner.last_entry_state, "room_confirmed")
+        self.assertEqual(runner.last_identity_status, "match")
+
+    def test_top_bar_name_confirms_room_without_any_markers(self):
+        """19:00 复测的真实故障：dump 读不到、截图里没有评论区和点赞，
+        只有顶部栏主播名——名字对上即确认进房，不判 LOADING 死等。"""
+        adb = FlakyDumpAdb(
+            _list_xml(),
+            _room_xml_not_done(),
+            _room_xml_completed(),
+            avatar_xy=(60, 620),
+            button_xy=(360, 1350),
+            blank_reads={3},  # 长按后那一次确认读数漏掉
+        )
+        runner = Runner(
+            adb=adb,
+            ocr=FakeOcr(
+                ["正在直播 刘媛媛", "刘媛媛 2275", "刘媛媛 2275"],
+                boxes={"刘媛媛": [("刘媛媛", 140, 620, 0.99)]},
+            ),
+            ledger_path=Path("/tmp/test-ledger.md"),
+            log=lambda *_: None,
+            device_profile=DEVICE_PROFILES["redmi-k100"],
+        )
+        runner.ocr.finds = {"刘媛媛": (140, 620)}
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertTrue(runner.enter_room("刘媛媛"))
+        self.assertEqual(runner.adb.taps, [])
+        self.assertEqual(
+            [s[:4] for s in runner.adb.swipes], [(60, 620, 60, 620)]
+        )
+        self.assertEqual(runner.last_entry_state, "room_confirmed")
+        self.assertEqual(runner.last_identity_status, "match")
+
+    def test_entry_page_identity_recorded_separately(self):
+        """GPT-6 裁决：物理状态、页面状态、身份状态分开记录。进错房时
+        三者分别是：进房确认失败（entered False）、页面是房内、
+        身份不符并记下实际房间名。"""
+        adb = ScriptedAdb(
+            _list_xml(),
+            _dump_xml(
+                _dump_node("嘉之派", False, "[100,200][300,280]")
+                + _dump_node("说点什么", False, "[100,1400][300,1450]")
+            ),
+            _room_xml_completed(),
+            avatar_xy=(60, 620),
+            button_xy=(360, 1350),
+        )
+        runner = Runner(
+            adb=adb,
+            ocr=FakeOcr(
+                ["正在直播 刘媛媛", "嘉之派 2275"],
+                boxes={"刘媛媛": [("刘媛媛", 140, 620, 0.99)]},
+            ),
+            ledger_path=Path("/tmp/test-ledger.md"),
+            log=lambda *_: None,
+            device_profile=DEVICE_PROFILES["redmi-k100"],
+        )
+        runner.ocr.finds = {"刘媛媛": (140, 620)}
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertFalse(runner.enter_room("刘媛媛"))
+        self.assertEqual(runner.last_entry_state, "wrong_room")
+        self.assertEqual(runner.last_page_state, "room")
+        self.assertEqual(runner.last_identity_status, "mismatch")
+        self.assertIn("嘉之派", runner.last_identity_actual or "")
+
+    def test_unknown_page_state_stops_without_scrolling(self):
+        """确认失败后房内/列表都无法判断时：停止进房，不盲目滑动。"""
+        adb = FlakyDumpAdb(
+            _list_xml(),
+            _room_xml_not_done(),
+            _room_xml_completed(),
+            avatar_xy=(60, 620),
+            button_xy=(360, 1350),
+            blank_reads={3, 4, 5, 6, 7, 8, 9, 10, 11, 12},
+        )
+        runner = Runner(
+            adb=adb,
+            ocr=FakeOcr(["正在直播 刘媛媛", "", "", "", "", ""]),
+            ledger_path=Path("/tmp/test-ledger.md"),
+            log=lambda *_: None,
+            device_profile=DEVICE_PROFILES["redmi-k100"],
+        )
+        runner.ocr.finds = {"刘媛媛": (140, 620)}
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertFalse(runner.enter_room("刘媛媛"))
+        self.assertEqual(runner.adb.taps, [])
+        # 只有一次头像长按，绝无列表滑动。
+        self.assertEqual(
+            [s[:4] for s in runner.adb.swipes], [(60, 620, 60, 620)]
+        )
+
+
+class RunScriptedAdb(Adb):
+    """Adb whose run() answers from a script, no real device.
+
+    script maps an args tuple to (returncode, stdout bytes).
+    """
+
+    def __init__(self, script):
+        super().__init__(adb_path="fake-adb")
+        self.script = script
+        self.calls = []
+
+    def run(self, *args, timeout=60.0):
+        self.calls.append(args)
+        rc, out = self.script[args]
+        return subprocess.CompletedProcess(args, rc, stdout=out, stderr=b"")
+
+
+class ScreencapFallbackTests(unittest.TestCase):
+    """2026-12-10 Stage A 复测：截图快路径 + exec-out 回退。
+
+    快路径（adb shell screencap -p）真机 10 次 6.9–9.2 秒，
+    旧路径 25.5–30.2 秒；快路径失败必须回退，绝不把旧截图
+    当新截图用，两路都失败必须明确报错。
+    """
+
+    def test_fast_path_used_when_valid(self):
+        png = _real_png()
+        adb = RunScriptedAdb({
+            ("shell", "screencap", "-p"): (0, png),
+            ("exec-out", "screencap", "-p"): (0, b"stale"),
+        })
+        self.assertEqual(adb.screencap_png(), png)
+        self.assertEqual(adb.calls, [("shell", "screencap", "-p")])
+
+    def test_non_png_fast_output_falls_back_to_exec_out(self):
+        fresh = _real_png()
+        adb = RunScriptedAdb({
+            ("shell", "screencap", "-p"): (0, b"not a png"),
+            ("exec-out", "screencap", "-p"): (0, fresh),
+        })
+        # 返回的是回退路径新截的那张，不是快路径的坏数据。
+        self.assertEqual(adb.screencap_png(), fresh)
+        self.assertEqual(adb.calls, [
+            ("shell", "screencap", "-p"),
+            ("exec-out", "screencap", "-p"),
+        ])
+
+    def test_both_paths_failing_raises(self):
+        from douyin_fudai_runner import AdbError
+
+        adb = RunScriptedAdb({
+            ("shell", "screencap", "-p"): (0, b"junk"),
+            ("exec-out", "screencap", "-p"): (1, b""),
+        })
+        with self.assertRaises(AdbError):
+            adb.screencap_png()
+
+
+class ProcessRoomTests(unittest.TestCase):
+    """Non-Mock run_round integration tests (GPT-6 第二轮 C).
+
+    The real run_round() / process_room() / participate() /
+    _record_participation() run end to end. Only the external
+    ADB + OCR are controlled stand-ins (FakeAdb / FakeOcr), which
+    GPT-6 explicitly allows as long as it is stated. No production
+    function is mocked here.
+    """
+
+    def _runner(self, tmp, panel_text, verify_text="倒计时 03:30",
+                completed=True, avatar_tap_flips=True, ledger_name="ledger.md"):
+        from douyin_fudai_runner import DEVICE_PROFILES
+
+        adb = ScriptedAdb(
+            _list_xml(),
+            _room_xml_not_done(),
+            _room_xml_completed() if completed else None,
+            avatar_xy=(60, 620),
+            button_xy=(360, 1350),
+            avatar_tap_flips=avatar_tap_flips,
+        )
+        # Text consumption order (positional FakeOcr): 1 列表截图、
+        # 2 身份核实顶部栏、3 close_popups、4 开袋首拍、5 面板、
+        # 6 二次核实、7 退出后列表确认。身份核实多消耗一次截图，
+        # 面板与退出确认的文字须按此顺序排，否则面板读不到。
+        ocr = FakeOcr(
+            ["正在直播 刘媛媛", "刘媛媛 2275", "直播间", "直播间",
+             panel_text, verify_text, "正在直播 刘媛媛"],
+            finds={"刘媛媛": (140, 620)},
+            boxes={"刘媛媛": [("刘媛媛", 140, 620, 0.99)]},
+        )
+        runner = Runner(
+            adb=adb,
+            ocr=ocr,
+            ledger_path=Path(tmp) / ledger_name,
+            log=lambda *_: None,
+            device_profile=DEVICE_PROFILES["redmi-k100"],
+        )
+        return runner
+
+    def test_success_writes_one_row_and_enters_once(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._runner(
+                tmp, "超级福袋 iPhone 17 倒计时 04:00 任务 (1/2) 发送评论即可参与"
+            )
+            with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+                nxt = runner.run_round(["刘媛媛"])
+            self.assertIsNotNone(nxt)
+            rows = (Path(tmp) / "ledger.md").read_text(encoding="utf-8")
+            self.assertEqual(rows.count("刘媛媛"), 1)
+            self.assertIn("已参与，待查", rows)
+            # GPT-6 裁决 2026-12-10：奖品名必须进结构化记录——台账行
+            # 里是真实奖品名，不再是“见面板”。
+            self.assertIn("iPhone 17", rows)
+            self.assertNotIn("见面板", rows)
+            # Single entry: one avatar long-press, one bag tap,
+            # one comment tap.
+            self.assertEqual(runner.adb.taps, [(50, 350), (360, 1350)])
+            self.assertIn((60, 620, 60, 620, 300, 10.0), runner.adb.swipes)
+            self.assertEqual(runner.adb.keys, [4])
+
+    def test_three_confirmed_failures_record_once(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._runner(
+                tmp, "超级福袋 iPhone 17 倒计时 04:00 任务 (1/2) 发送评论即可参与",
+                completed=False,
+            )
+            with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+                runner.run_round(["刘媛媛"])
+            rows = (Path(tmp) / "ledger.md").read_text(encoding="utf-8")
+            self.assertEqual(rows.count("刘媛媛"), 1)
+            self.assertIn("未确认参加", rows)
+            self.assertIn("否", rows)
+            comment_taps = [t for t in runner.adb.taps if t == (360, 1350)]
+            self.assertEqual(len(comment_taps), 3)
+            self.assertEqual(runner.adb.keys, [4])
+
+    def test_non_target_prize_skips_without_participating(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._runner(tmp, "超级福袋 平板电脑 倒计时 04:00")
+            with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+                nxt = runner.run_round(["刘媛媛"])
+            self.assertIsNone(nxt)
+            self.assertFalse((Path(tmp) / "ledger.md").exists())
+            self.assertIn("刘媛媛", runner.session_skipped_rooms)
+            self.assertEqual(runner.adb.taps, [(50, 350)])
+            self.assertIn((60, 620, 60, 620, 300, 10.0), runner.adb.swipes)
+            self.assertEqual(runner.adb.keys, [4])
+
+    def test_not_due_round_is_left_for_the_schedule(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._runner(tmp, "超级福袋 iPhone 17 倒计时 06:00")
+            with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+                nxt = runner.run_round(["刘媛媛"])
+            self.assertIsNotNone(nxt)
+            self.assertFalse((Path(tmp) / "ledger.md").exists())
+            self.assertEqual(runner.adb.taps, [(50, 350)])
+            self.assertIn((60, 620, 60, 620, 300, 10.0), runner.adb.swipes)
+
+    def test_already_participated_panel_is_not_recorded_twice(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            from douyin_fudai_runner import DEVICE_PROFILES
+
+            adb = ScriptedAdb(
+                _list_xml(),
+                _room_xml_completed(),
+                _room_xml_completed(),
+                avatar_xy=(60, 620),
+                button_xy=(360, 1350),
+            )
+            # Text consumption order: 1 列表、2 身份核实顶部栏
+            # （须含房间名）、3 close_popups、4 开袋首拍、5 面板、
+            # 6 二次核实、7 退出后列表确认。
+            ocr = FakeOcr(
+                ["正在直播 刘媛媛", "刘媛媛 说点什么 发送", "直播间", "直播间",
+                 "超级福袋 iPhone 17 倒计时 04:00", "倒计时 03:30",
+                 "正在直播 刘媛媛"],
+                finds={"刘媛媛": (140, 620)},
+                boxes={"刘媛媛": [("刘媛媛", 140, 620, 0.99)]},
+            )
+            runner = Runner(
+                adb=adb,
+                ocr=ocr,
+                ledger_path=Path(tmp) / "ledger.md",
+                log=lambda *_: None,
+                device_profile=DEVICE_PROFILES["redmi-k100"],
+            )
+            with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+                runner.run_round(["刘媛媛"])
+            self.assertFalse((Path(tmp) / "ledger.md").exists())
+            self.assertNotIn((360, 1350), runner.adb.taps)
+
+    def test_partial_success_panel_is_not_counted(self):
+        import tempfile
+
+        # 完成面板只有“任务已完成 等待开奖”，没有“请勿离开直播间”：
+        # GPT-6 闭环验收要求两项同时出现才算参加成功。
+        partial_completed = _dump_xml(
+            _dump_node("任务已完成 等待开奖", False, "[200,900][500,950]")
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._runner(
+                tmp, "超级福袋 iPhone 17 倒计时 04:00 任务 (1/2) 发送评论即可参与"
+            )
+            runner.adb.completed_xml = partial_completed
+            with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+                runner.run_round(["刘媛媛"])
+            rows = (Path(tmp) / "ledger.md").read_text(encoding="utf-8")
+            self.assertIn("未确认参加", rows)
+            self.assertNotIn("已参与，待查", rows)
+            self.assertIn("请勿离开直播间", runner.last_comment_abandon_reason)
+            # 只点了一次一键评论（点后复核不全就不再点、不记成功）。
+            comment_taps = [t for t in runner.adb.taps if t == (360, 1350)]
+            self.assertEqual(len(comment_taps), 1)
+
+
+class StrictSuccessTests(unittest.TestCase):
+    """GPT-6 闭环验收：参加成功必须同时识别到“任务已完成 等待开奖”
+    和“请勿离开直播间”；只有一项不算成功。"""
+
+    def test_both_markers_required(self):
+        from douyin_fudai_runner import Runner
+
+        self.assertTrue(
+            Runner._panel_confirms_success(
+                "任务已完成 等待开奖\n请勿离开直播间，否则会失去抽奖资格哦"
+            )
+        )
+        self.assertFalse(
+            Runner._panel_confirms_success("任务已完成 等待开奖")
+        )
+        self.assertFalse(Runner._panel_confirms_success("请勿离开直播间"))
+        self.assertFalse(Runner._panel_confirms_success("已参与"))
+        self.assertFalse(Runner._panel_confirms_success(""))
+
+
+class LedgerFailureTests(unittest.TestCase):
+    """append_participation() restored (GPT-6 第二轮，第一阶段).
+
+    The real method runs against a real ledger file. No test here
+    mocks append_participation() or _record_participation().
+    """
+
+    def _item(self):
+        from statistics_core import ScheduleItem, assess
+
+        assessment = assess(
+            Observation("刘媛媛", NOW, ocr_text="iPhone 17 福袋 02:00")
+        )
+        return ScheduleItem(
+            room="刘媛媛",
+            opening_at=assessment.opening_at,
+            return_at=NOW,
+            lead_seconds=0.0,
+            idle_seconds=0.0,
+            assessment=assessment,
+        )
+
+    def test_append_participation_writes_real_row(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = make_runner(FakeOcr([]), ledger=str(Path(tmp) / "ledger.md"))
+            runner.append_participation(self._item(), NOW, "已参与，待查")
+            text = (Path(tmp) / "ledger.md").read_text(encoding="utf-8")
+            self.assertIn("刘媛媛", text)
+            self.assertIn("已参与，待查", text)
+            self.assertIn("开奖", text)
+
+    def test_append_participation_dry_run_writes_nothing(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "ledger.md"
+            runner = make_runner(FakeOcr([]), ledger=str(ledger))
+            runner.dry_run = True
+            logs = []
+            runner.log = lambda msg: logs.append(msg)
+            runner.append_participation(self._item(), NOW, "已参与，待查")
+            self.assertFalse(ledger.exists())
+            self.assertTrue(any("[dry-run]" in m for m in logs))
+
+    def test_record_participation_duplicate_writes_with_diagnostic(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = []
+            runner = make_runner(FakeOcr([]), ledger=str(Path(tmp) / "ledger.md"))
+            runner.log = lambda msg: logs.append(msg)
+            item = self._item()
+            self.assertTrue(runner._record_participation(item, NOW, "已参与，待查"))
+            # GPT-6 第三轮：同房同开奖去重取消拦截、只留诊断——第二
+            # 次仍写入（失败首试后成功重试的记录不能丢），只记一条诊断。
+            self.assertTrue(runner._record_participation(item, NOW, "已参与，待查"))
+            text = (Path(tmp) / "ledger.md").read_text(encoding="utf-8")
+            self.assertEqual(text.count("刘媛媛"), 2)
+            self.assertTrue(any("重复记账诊断" in m for m in logs))
+
+    def test_record_participation_ledger_failure_falls_back(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_dir = Path(tmp) / "ledger-dir"
+            ledger_dir.mkdir()
+            logs = []
+            runner = make_runner(FakeOcr([]), ledger=str(ledger_dir))
+            runner.log = lambda msg: logs.append(msg)
+            ok = runner._record_participation(self._item(), NOW, "已参与，待查")
+            self.assertFalse(ok)
+            self.assertTrue(any("记账失败" in m for m in logs))
+            # 写盘失败不得静默吞：失败记进 ledger_errors，待 run_round 汇总。
+            self.assertTrue(runner.ledger_errors)
+            fallback = Path(str(ledger_dir) + ".failed.log")
+            self.assertTrue(fallback.exists())
+            self.assertIn("刘媛媛", fallback.read_text(encoding="utf-8"))
+
+    def test_run_round_survives_ledger_failure(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_dir = Path(tmp) / "ledger-dir"
+            ledger_dir.mkdir()
+            runner = ProcessRoomTests()._runner(
+                tmp, "超级福袋 iPhone 17 倒计时 04:00 任务 (1/2) 发送评论即可参与",
+                ledger_name="ledger-dir",
+            )
+            with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+                nxt = runner.run_round(["刘媛媛"])
+            # The old crash (AttributeError) is gone: the round
+            # returns the next opening instead of killing the loop.
+            self.assertIsNotNone(nxt)
+            fallback = Path(tmp) / "ledger-dir.failed.log"
+            self.assertTrue(fallback.exists())
+            self.assertIn("已参与，待查", fallback.read_text(encoding="utf-8"))
+
+
+class SegmentSkipTests(unittest.TestCase):
+    """Per-segment skip list (user 2026-12-10 10:07)."""
+
+    def test_skip_clears_on_new_segment(self):
+        runner = make_runner(FakeOcr([]))
+        runner.session_skipped_rooms = {"刘媛媛"}
+        runner.skip_segment_key = "day-2026-12-07"
+        runner._refresh_segment_skip(datetime(2026, 12, 7, 10, 0))
+        self.assertEqual(runner.session_skipped_rooms, {"刘媛媛"})
+        runner._refresh_segment_skip(datetime(2026, 12, 7, 16, 0))
+        self.assertEqual(runner.session_skipped_rooms, set())
+
+    def test_night_segment_spans_midnight(self):
+        runner = make_runner(FakeOcr([]))
+        self.assertEqual(
+            runner._segment_key(datetime(2026, 12, 7, 21, 0)), "night-2026-12-07"
+        )
+        self.assertEqual(
+            runner._segment_key(datetime(2026, 12, 8, 1, 0)), "night-2026-12-07"
+        )
+        self.assertEqual(
+            runner._segment_key(datetime(2026, 12, 8, 8, 0)), "day-2026-12-08"
+        )
+        self.assertEqual(
+            runner._segment_key(datetime(2026, 12, 8, 2, 0)), "off-2026-12-08-02"
+        )
+
+    def test_include_other_phones_bypasses_segment_skip(self):
+        runner = make_runner(FakeOcr([]))
+        runner.session_skipped_rooms = {"琦儿"}
+        runner.skip_segment_key = runner._segment_key(datetime.now())
+        called = []
+        runner.process_room = lambda room: (called.append(room) or None)
+        runner.include_other_phones = True
+        runner.scan_follow_list(["琦儿"])
+        self.assertEqual(called, ["琦儿"])
+        runner.include_other_phones = False
+        called.clear()
+        runner.scan_follow_list(["琦儿"])
+        self.assertEqual(called, [])
+
+
+class CheckResultsModeTests(unittest.TestCase):
+    """--check-results wires check_result() into the 03:00 flow."""
+
+    def test_check_results_mode_calls_check_result_not_run_round(self):
+        from douyin_fudai_runner import main
+
+        with (
+            mock.patch("douyin_fudai_runner.Adb") as mock_adb,
+            mock.patch("douyin_fudai_runner.RapidOcr"),
+            mock.patch("douyin_fudai_runner.Runner") as mock_runner_cls,
+        ):
+            mock_adb.return_value.devices.return_value = (
+                "List of devices attached\nfake-device\tdevice\n"
+            )
+            mock_runner_cls.return_value.check_result.return_value = "not_won"
+            rc = main([
+                "--rooms", "琦儿", "--allow-run", "--once", "--check-results",
+            ])
+        self.assertEqual(rc, 0)
+        mock_runner_cls.return_value.check_result.assert_called_once()
+        mock_runner_cls.return_value.run_round.assert_not_called()
+
+
+def _coupon_xml(with_close=True):
+    nodes = (
+        _dump_node("抖音支付", False, "[300,600][420,650]")
+        + _dump_node("0.01元得10.08元无门槛券", False, "[100,700][620,780]")
+        + _dump_node("开心收下", True, "[200,1300][520,1400]")
+    )
+    if with_close:
+        nodes += _dump_node("关闭", True, "[319,697][399,777]")
+    return _dump_xml(nodes)
+
+
+def _badge_test_png(kind):
+    """Synthetic 720x1560 frame: pink gift patch, orange ticket, or blank."""
+    import io
+
+    from PIL import Image
+
+    img = Image.new("RGB", (720, 1560), "white")
+    if kind == "pink-left":
+        colour, box = (255, 90, 200), (30, 300, 80, 360)
+    elif kind == "pink-right":
+        colour, box = (255, 90, 200), (110, 300, 160, 360)
+    elif kind == "orange-left":
+        colour, box = (255, 150, 40), (30, 300, 80, 360)
+    else:
+        colour, box = None, None
+    if colour is not None:
+        for x in range(box[0], box[2] + 1):
+            for y in range(box[1], box[3] + 1):
+                img.putpixel((x, y), colour)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class LeaveRoomTests(unittest.TestCase):
+    """leave_room() 正向确认（2026-12-10 复测：空 dump 假确认）。
+
+    旧逻辑“dump 里无说点什么/发送即判退出”在 dump 为空时返回
+    True，实机已证实仍在房内。新逻辑：空读数一律判 unknown、
+    返回 False；只有识别到直播列表页正向特征才返回 True。
+    """
+
+    def _runner(self, adb, ocr_texts):
+        return Runner(
+            adb=adb,
+            ocr=FakeOcr(ocr_texts),
+            ledger_path=Path("/tmp/test-ledger.md"),
+            log=lambda *_: None,
+        )
+
+    def test_empty_dump_and_empty_ocr_is_not_exit(self):
+        adb = FlakyDumpAdb(
+            _list_xml(), _room_xml_not_done(), blank_reads={1, 2, 3}
+        )
+        adb.dump_xml = _room_xml_not_done()
+        runner = self._runner(adb, [""])
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertFalse(runner.leave_room())
+        # 页面状态无法判断：一次返回键也不应按。
+        self.assertEqual(adb.keys, [])
+        self.assertEqual(adb.taps, [])
+        # GPT-6 裁决 2026-12-11：空 dump/截图绝不算退出成功，
+        # 记 EXIT_UNKNOWN；有限复查（3 次）后明确停止，不无限等。
+        self.assertEqual(runner.last_exit_state, "EXIT_UNKNOWN")
+        self.assertEqual(adb._dump_reads, 3)
+
+    def test_room_then_list_returns_true(self):
+        adb = ScriptedAdb(_list_xml(), _room_xml_not_done())
+        adb.dump_xml = _room_xml_not_done()
+        # dump-first：第一次分类由 dump 判定为房内，不耗截图；
+        # 退回列表后那次分类才截图，OCR 只需给列表文本。
+        runner = self._runner(
+            adb,
+            ["正在直播\n暂时没有更多了\n卖货\n卖货"],
+        )
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertTrue(runner.leave_room())
+        self.assertEqual(adb.keys, [4])
+        # GPT-6 裁决 2026-12-11：只有确认回到列表页才算 EXIT_VERIFIED。
+        self.assertEqual(runner.last_exit_state, "EXIT_VERIFIED")
+
+    def test_back_closing_overlay_is_not_recorded_as_exit(self):
+        """GPT-6 裁决 2026-12-11：返回键可能先关掉购物车而不是退房，
+        所以每次按返回后都要重新判断页面状态。第一次返回关掉遮挡层
+        （仍在房内），第二次返回才退到列表页——只有确认回到列表页
+        才记 EXIT_VERIFIED，第一次返回绝不能误记为退出。"""
+        adb = BackSequenceAdb(
+            [_room_xml_not_done(), _room_xml_not_done(), _list_xml()]
+        )
+        runner = self._runner(
+            adb,
+            ["正在直播\n暂时没有更多了\n卖货\n卖货"],
+        )
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertTrue(runner.leave_room())
+        # 两次返回：第一次关遮挡层，第二次退房；退出只在列表确认后。
+        self.assertEqual(adb.keys, [4, 4])
+        self.assertEqual(runner.last_exit_state, "EXIT_VERIFIED")
+
+    def test_transient_blank_recovers_then_exits(self):
+        """GPT-6 裁决 2026-12-11：退出时页面暂时无法读取不是失败，
+        等一等再重新截图复查（过渡期的短暂空白会过去），复查到房内
+        再按返回，确认回到列表页才算退出成功。"""
+        adb = FlakyDumpAdb(
+            _list_xml(), _room_xml_not_done(), blank_reads={1}
+        )
+        adb.dump_xml = _room_xml_not_done()
+        runner = self._runner(
+            adb,
+            ["", "正在直播\n暂时没有更多了\n卖货\n卖货"],
+        )
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertTrue(runner.leave_room())
+        self.assertEqual(adb.keys, [4])
+        self.assertEqual(runner.last_exit_state, "EXIT_VERIFIED")
+
+    def test_coupon_popup_is_not_list_and_closes_via_dump_node(self):
+        adb = ScriptedAdb(
+            _coupon_xml(),
+            _room_xml_not_done(),
+            _list_xml(),
+            button_xy=(359, 737),
+        )
+        # dump-first：第一次分类由 dump 判定为券弹窗，不耗截图；
+        # 关弹窗后那次分类才截图，OCR 只需给列表文本。
+        runner = self._runner(
+            adb,
+            ["正在直播\n暂时没有更多了"],
+        )
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertTrue(runner.leave_room())
+        # 只点了 dump 里的“关闭”节点，没点“开心收下”，没按返回键。
+        self.assertEqual(adb.taps, [(359, 737)])
+        self.assertEqual(adb.keys, [])
+
+    def test_coupon_popup_without_close_node_stops(self):
+        adb = DumpXmlAdb(_coupon_xml(with_close=False))
+        runner = self._runner(
+            adb, ["抖音支付\n0.01元得10.08元无门槛券\n开心收下"]
+        )
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertFalse(runner.leave_room())
+        self.assertEqual(adb.taps, [])
+        self.assertEqual(adb.keys, [])
+
+
+class BadgeSideTests(unittest.TestCase):
+    """find_badge_side()：粉色礼物徽章 vs 橙色优惠券（OCR 无法区分）。
+
+    实测依据（2026-12-10，4 张房内截图）：有徽章时粉像素约 321、
+    橙黄 ≤85；只有券时橙黄约 2000、粉 ≤85。
+    """
+
+    def test_pink_left_is_badge(self):
+        self.assertEqual(find_badge_side(_badge_test_png("pink-left")), "left")
+
+    def test_pink_right_is_badge(self):
+        self.assertEqual(find_badge_side(_badge_test_png("pink-right")), "right")
+
+    def test_orange_ticket_is_not_badge(self):
+        self.assertEqual(find_badge_side(_badge_test_png("orange-left")), "")
+
+    def test_blank_frame_is_not_badge(self):
+        self.assertEqual(find_badge_side(_badge_test_png("blank")), "")
+
+    def test_real_frames_agree_with_recorded_evidence(self):
+        import os
+
+        # 2026-12-10 修正：复测记录曾写“两轮房内均无福袋”，实为误判。
+        # r1-02 右侧确有粉色礼物徽章（倒计时 08:27），左侧是优惠券；
+        # 复测先点了左侧 (50,350) 才打开券弹窗，右徽章从未被点。
+        # r3-02 两侧均无徽章。检测器在 5 张实机截图上全部判对。
+        cases = [
+            ("shots/stage-a-20261210-1317/a1-r1-02-in-room.png", "left"),
+            ("shots/stage-a-20261210-1317/b3-02-in-room.png", "right"),
+            ("shots/stage-a-20261210-retest/r1-02-in-room.png", "right"),
+            ("shots/stage-a-20261210-retest/r3-02-in-room.png", ""),
+        ]
+        if not all(os.path.exists(p) for p, _ in cases):
+            self.skipTest("real stage-A frames not present")
+        for path, expected in cases:
+            with open(path, "rb") as fh:
+                self.assertEqual(find_badge_side(fh.read()), expected, path)
+
+
+class OpenBagPanelNoBadgeTests(unittest.TestCase):
+    """无徽章时不点徽章坐标（2026-12-10 复测：盲点开了券弹窗）。"""
+
+    def test_no_badge_never_taps_bag_coordinates(self):
+        adb = FakeAdb()
+        runner = Runner(
+            adb=adb,
+            ocr=FakeOcr([""]),
+            ledger_path=Path("/tmp/test-ledger.md"),
+            log=lambda *_: None,
+        )
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertIsNone(runner.open_bag_panel("广东夫妇"))
+        for coord in [(50, 350), (130, 350)]:
+            self.assertNotIn(coord, adb.taps)
+
+
+class ConfigPrecheckTests(unittest.TestCase):
+    """启动前配置完整性检查（GPT-6 裁决 2026-12-12：批准修复配置
+    缺键和启动前校验）。必需字段缺失、类型错误、坐标格式错误、
+    无效值都必须在启动抖音、执行任何 ADB 手机操作之前被拦住，
+    报错包含配置名、字段名和原因；不回退到其他设备配置、不静默
+    默认值。2026-12-12 19:00 华为复测就是缺键中途崩溃：mate20pro
+    缺 live_list_avatar_x 等三个进房键，enter_room() 进房阶段才
+    发现、抛 KeyError。"""
+
+    def _complete_profile(self):
+        return {
+            "screen": (720, 1560),
+            "density": 292,
+            "calibrated": True,
+            "bag_icon_candidates": [(50, 350), (130, 350)],
+            "cart_tap": (410, 1405),
+            "live_list_avatar_x": (60, 430),
+            "live_list_avatar_column_split_x": 360,
+            "live_list_scroll": (360, 1200, 360, 700),
+        }
+
+    def test_complete_profile_passes(self):
+        self.assertEqual(
+            validate_device_profile(self._complete_profile(), "test"), []
+        )
+        # 红米正式配置是完整的，必须通过预检。
+        self.assertEqual(
+            validate_device_profile(DEVICE_PROFILES["redmi-k100"], "redmi-k100"),
+            [],
+        )
+
+    def test_missing_entry_keys_are_reported(self):
+        # 2026-12-12 华为复测崩溃的真实形状：缺三个进房键。
+        profile = self._complete_profile()
+        for key in (
+            "live_list_avatar_x",
+            "live_list_avatar_column_split_x",
+            "live_list_scroll",
+        ):
+            del profile[key]
+        errors = validate_device_profile(profile, "mate20pro")
+        self.assertEqual(len(errors), 3)
+        joined = "\n".join(errors)
+        for key in (
+            "live_list_avatar_x",
+            "live_list_avatar_column_split_x",
+            "live_list_scroll",
+        ):
+            self.assertIn(key, joined)
+        self.assertIn("mate20pro", joined)
+
+    def test_missing_field_is_reported(self):
+        profile = self._complete_profile()
+        del profile["cart_tap"]
+        errors = validate_device_profile(profile, "test")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("cart_tap", errors[0])
+
+    def test_type_error_is_reported(self):
+        profile = self._complete_profile()
+        profile["density"] = "292"
+        profile["cart_tap"] = "410,1405"
+        errors = validate_device_profile(profile, "test")
+        joined = "\n".join(errors)
+        self.assertIn("density", joined)
+        self.assertIn("cart_tap", joined)
+
+    def test_format_error_is_reported(self):
+        profile = self._complete_profile()
+        profile["live_list_scroll"] = (360, 1200, 360)
+        profile["live_list_avatar_x"] = (430, 60)
+        profile["bag_icon_candidates"] = []
+        errors = validate_device_profile(profile, "test")
+        joined = "\n".join(errors)
+        self.assertIn("live_list_scroll", joined)
+        self.assertIn("live_list_avatar_x", joined)
+        self.assertIn("bag_icon_candidates", joined)
+
+    def test_invalid_value_is_reported(self):
+        profile = self._complete_profile()
+        profile["cart_tap"] = (720, 1405)  # x 超出 720 宽屏幕
+        profile["calibrated"] = False
+        errors = validate_device_profile(profile, "test")
+        joined = "\n".join(errors)
+        self.assertIn("cart_tap", joined)
+        self.assertIn("calibrated", joined)
+
+    def test_main_precheck_failure_never_touches_phone(self):
+        # 预检失败时，抖音启动和所有 ADB 手机操作均未发生：
+        # Adb 对象根本不创建。
+        from douyin_fudai_runner import main
+
+        incomplete = self._complete_profile()
+        del incomplete["live_list_avatar_x"]
+        with (
+            mock.patch.dict(DEVICE_PROFILES, {"test-incomplete": incomplete}),
+            mock.patch("douyin_fudai_runner.Adb") as mock_adb,
+        ):
+            rc = main([
+                "--rooms", "琦儿", "--allow-run", "--once",
+                "--device-profile", "test-incomplete",
+            ])
+        self.assertEqual(rc, 2)
+        mock_adb.assert_not_called()
+
+
+class AdbOfflineGateTests(unittest.TestCase):
+    """ADB 离线门禁（GPT-6 裁决 2026-12-11：批准切换华为执行设备，
+    修复 ADB 门禁）。逐行解析 adb devices，精确匹配目标 serial，
+    状态严格等于 device 才放行；不存在、offline、unauthorized、
+    输出为空、服务端瞬时掉线一律 fail closed。2026-12-11 19:20
+    复测崩溃的根因就是子串判断：华为那行的 "device" 让 offline
+    的红米被误放行。"""
+
+    _HUAWEI_ON = (
+        "List of devices attached\n"
+        "127.0.0.1:15559\tdevice\n"
+        "127.0.0.1:15560\toffline\n"
+    )
+    _REDMI_ON = (
+        "List of devices attached\n"
+        "127.0.0.1:15559\toffline\n"
+        "127.0.0.1:15560\tdevice\n"
+    )
+
+    def test_huawei_device_redmi_offline(self):
+        self.assertTrue(is_device_online(self._HUAWEI_ON, "127.0.0.1:15559"))
+        self.assertFalse(is_device_online(self._HUAWEI_ON, "127.0.0.1:15560"))
+        self.assertEqual(device_state(self._HUAWEI_ON, "127.0.0.1:15560"), "offline")
+
+    def test_redmi_device_huawei_offline(self):
+        self.assertTrue(is_device_online(self._REDMI_ON, "127.0.0.1:15560"))
+        self.assertFalse(is_device_online(self._REDMI_ON, "127.0.0.1:15559"))
+        self.assertEqual(device_state(self._REDMI_ON, "127.0.0.1:15559"), "offline")
+
+    def test_target_absent_is_rejected(self):
+        out = "List of devices attached\n127.0.0.1:15559\tdevice\n"
+        self.assertIsNone(device_state(out, "127.0.0.1:15560"))
+        self.assertFalse(is_device_online(out, "127.0.0.1:15560"))
+
+    def test_target_unauthorized_is_rejected(self):
+        out = "List of devices attached\n127.0.0.1:15559\tunauthorized\n"
+        self.assertEqual(device_state(out, "127.0.0.1:15559"), "unauthorized")
+        self.assertFalse(is_device_online(out, "127.0.0.1:15559"))
+
+    def test_empty_output_is_rejected(self):
+        self.assertIsNone(device_state("", "127.0.0.1:15559"))
+        self.assertFalse(is_device_online("", "127.0.0.1:15559"))
+        self.assertEqual(device_serials(""), [])
+
+    def test_multiple_devices_judged_by_serial_only(self):
+        out = (
+            "List of devices attached\n"
+            "127.0.0.1:15559\tdevice\n"
+            "127.0.0.1:15560\tdevice\n"
+        )
+        self.assertTrue(is_device_online(out, "127.0.0.1:15559"))
+        self.assertTrue(is_device_online(out, "127.0.0.1:15560"))
+        self.assertEqual(
+            device_serials(out),
+            ["127.0.0.1:15559", "127.0.0.1:15560"],
+        )
+
+    def test_adb_server_transient_failure_is_rejected(self):
+        # 2026-12-11 19:14:41 实测：adb devices 返回空列表，
+        # 2 分钟后自行恢复。空列表、daemon 报错都不得放行。
+        self.assertFalse(is_device_online("List of devices attached\n\n", "127.0.0.1:15559"))
+        self.assertFalse(
+            is_device_online(
+                "adb: failed to check server version: cannot connect to daemon\n",
+                "127.0.0.1:15559",
+            )
+        )
+
+
+class BadgeRecognitionTests(unittest.TestCase):
+    """GPT-6 裁决 2026-12-11（福袋徽章漏判与退出状态恢复）：徽章
+    识别与购物车遮挡处理。徽章出现时间不固定，购物车兜底打开后
+    必须关掉再复查，仍无法确认记 UNKNOWN、不参加。"""
+
+    def _runner(self, adb, ocr_texts):
+        return Runner(
+            adb=adb,
+            ocr=FakeOcr(ocr_texts),
+            ledger_path=Path("/tmp/test-ledger.md"),
+            log=lambda *_: None,
+        )
+
+    def test_delayed_badge_recognised_on_fresh_screenshot(self):
+        """徽章延迟出现：前几次检查无徽章，后一次重新截图认出，
+        点开面板。每次检查都重新截图（不复用旧结果）。"""
+        adb = SequencePngAdb(
+            [
+                _badge_test_png("blank"),
+                _badge_test_png("blank"),
+                _badge_test_png("blank"),
+                _badge_test_png("pink-left"),
+            ]
+        )
+        runner = self._runner(adb, ["", "福袋 05:35 后开奖"])
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            text = runner.open_bag_panel("广东夫妇")
+        self.assertIsNotNone(text)
+        self.assertIn("福袋", text)
+        self.assertIn((50, 350), adb.taps)
+        self.assertGreaterEqual(adb.shot_count, 3)
+
+    def test_cart_fallback_closes_cart_and_badge_rechecked(self):
+        """购物车兜底跑过之后必须关掉购物车，再重新检查徽章：
+        购物车点按（410,1405）先于徽章点按（50,350），且关购物车
+        时只按一次返回。"""
+        adb = SequencePngAdb(
+            [
+                _badge_test_png("blank"),
+                _badge_test_png("blank"),
+                _badge_test_png("blank"),
+                _badge_test_png("pink-left"),
+            ]
+        )
+        runner = self._runner(adb, ["", "福袋 05:35 后开奖"])
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertIsNotNone(runner.open_bag_panel("广东夫妇"))
+        self.assertIn((410, 1405), adb.taps)
+        self.assertIn((50, 350), adb.taps)
+        self.assertLess(
+            adb.taps.index((410, 1405)), adb.taps.index((50, 350))
+        )
+        # 关购物车只按一次返回（不在未知页面上盲目连按）。
+        self.assertEqual(adb.keys.count(4), 1)
+
+    def test_coupon_only_never_counts_as_bag(self):
+        """只有橙色优惠券、没有粉色徽章时：不点徽章坐标，购物车
+        兜底也找不到袋子，最终返回 None（UNKNOWN），不参加。"""
+        adb = SequencePngAdb([_badge_test_png("orange-left")])
+        runner = self._runner(adb, [""])
+        with mock.patch("douyin_fudai_runner.time.sleep", lambda *_: None):
+            self.assertIsNone(runner.open_bag_panel("广东夫妇"))
+        for coord in [(50, 350), (130, 350)]:
+            self.assertNotIn(coord, adb.taps)
+
+    def test_unknown_badge_blocks_participation(self):
+        """徽章无法确认（UNKNOWN）时 process_room 不参加、不记账：
+        进房一次、面板 None、返回 None，台账不建文件、评论按钮
+        一次也不点。"""
+        import tempfile
+
+        from douyin_fudai_runner import DEVICE_PROFILES
+
+        class BlankPngScriptedAdb(ScriptedAdb):
+            def screencap_png(self):
+                return _badge_test_png("blank")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            adb = BlankPngScriptedAdb(
+                _list_xml(),
+                _room_xml_not_done(),
+                _room_xml_completed(),
+                avatar_xy=(60, 620),
+                button_xy=(360, 1350),
+            )
+            runner = Runner(
+                adb=adb,
+                ocr=FakeOcr(
+                    ["正在直播 刘媛媛", "刘媛媛 2275", "直播间", "直播间",
+                     "福袋 05:35 后开奖", "倒计时 03:30",
+                     "正在直播 刘媛媛"],
+                    finds={"刘媛媛": (140, 620)},
+                    boxes={"刘媛媛": [("刘媛媛", 140, 620, 0.99)]},
+                ),
+                ledger_path=Path(tmp) / "ledger.md",
+                log=lambda *_: None,
+                device_profile=DEVICE_PROFILES["redmi-k100"],
+            )
+            with mock.patch(
+                "douyin_fudai_runner.time.sleep", lambda *_: None
+            ):
+                self.assertIsNone(runner.process_room("刘媛媛"))
+            self.assertFalse((Path(tmp) / "ledger.md").exists())
+            # 评论按钮（360,1350）一次也没点：没有参加。
+            self.assertNotIn((360, 1350), adb.taps)
 
 
 if __name__ == "__main__":
